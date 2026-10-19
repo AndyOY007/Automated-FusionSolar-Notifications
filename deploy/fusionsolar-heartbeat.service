@@ -1,0 +1,9 @@
+[Unit]
+Description=FusionSolar poller heartbeat (watchdog)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=translight-iot
+WorkingDirectory=/home/translight-iot/Automated-FusionSolar-Notifications
+ExecStart=/home/translight-iot/Automated-FusionSolar-Notifications/.venv/bin/python heartbeat.py

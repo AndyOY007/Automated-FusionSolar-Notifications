@@ -1,0 +1,31 @@
+# Thresholds for health_digest.py. All times are UTC (= Africa/Accra, no DST).
+psh: 4.5                  # Ghana peak sun hours
+efficiency: 0.80
+
+daylight: {start_hour: 6, end_hour: 18}      # half-sine production shape
+eval_window: {start_hour: 8, end_hour: 17}   # inverter / zero-output checks only inside this
+
+fleet_relative_watch: 0.75     # plant yield / fleet median below this -> WATCH (soft)
+fleet_relative_after_hour: 9   # not evaluated before this hour
+perf_ratio_watch: 0.60         # actual / expected-to-now below this -> WATCH (soft)
+perf_ratio_after_hour: 10      # not evaluated before this hour
+weather_fleet_ratio: 0.50      # fleet median perf ratio below this -> weather_suspected
+persistence_minutes: 120       # soft conditions must also hold this long ago
+
+zero_power_frac_of_kwp: 0.005  # power <= this fraction of kWp counts as "zero"
+zero_consecutive: 2            # consecutive zero snapshots needed for ACTION
+fleet_producing_frac_of_kwp: 0.05  # fleet median above this = "fleet is producing"
+
+stale_plant_minutes: 45        # plant snapshot older than latest poll by this -> WATCH
+
+# Poller staleness is measured at the last scheduled poll time, so the digest
+# does not cry wolf outside polling hours. Keep in sync with SCHEDULE_CONFIG
+# in scheduler.py.
+poll_schedule:
+  weekday: {hours: [7, 18], minute_step: 30, stale_minutes: 45}   # mon-fri 07:00-18:30
+  weekend: {hours: [8, 16], minute_step: 60, stale_minutes: 75}   # sat,sun 08:00-16:00
+consecutive_failures: 3
+
+# Inverter state codes (NBI Table 5-1)
+fault_state_codes: [768]
+offline_state_codes: [769, 770, 771, 773, 774, 45056]

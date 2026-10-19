@@ -496,6 +496,7 @@ class FusionSolarNBIClient:
             code: {
                 "stationCode": code,
                 "plant_health": "Unknown",
+                "day_energy_kwh": None,
                 "pv_power_kw": None,
                 "grid_power_kw": None,
                 "battery_power_kw": None,
@@ -551,8 +552,10 @@ class FusionSolarNBIClient:
 
                     online, inverter_state_desc = _extract_status(data_item_map)
 
+                    state_raw = data_item_map.get("inverter_state")
                     snap["devices"].append(
                         {
+                            "devId": entry.get("devId"),
                             "devName": dev_meta.get("devName"),
                             "devTypeId": dev_type_id,
                             "label": type_info["label"],
@@ -560,6 +563,7 @@ class FusionSolarNBIClient:
                             "power_kw": power_kw,
                             "online": online,
                             "inverter_state": inverter_state_desc,
+                            "inverter_state_code": int(state_raw) if state_raw is not None else None,
                             "raw": data_item_map,
                         }
                     )
@@ -585,6 +589,10 @@ class FusionSolarNBIClient:
                 health_code = row.get("dataItemMap", {}).get("real_health_state")
                 if health_code is not None:
                     snap["plant_health"] = PLANT_HEALTH_STATE_DESCRIPTIONS.get(int(health_code), "Unknown")
+                # Already in this response; persisted for phase 2 monitoring.
+                day_power = row.get("dataItemMap", {}).get("day_power")
+                if day_power is not None:
+                    snap["day_energy_kwh"] = float(day_power)
 
         # --- active alarms, ONE call across all plants ------------------
         now_ms = int(time.time() * 1000)

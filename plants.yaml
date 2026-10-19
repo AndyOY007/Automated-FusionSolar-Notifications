@@ -1,0 +1,11 @@
+  # Installed capacity per plant. Matched to snapshots by id (plantCode, e.g.
+# "NE=58832560") first, then by case-insensitive name. The digest never calls
+# the API, so plants missing here are reported with "kWp not configured".
+# TODO: add the remaining plants (fleet has 9; only 6 known) and their ids.
+plants:
+  - {name: "Furniture Depot",   kwp: 50}
+  - {name: "Rocksters Taifa",   kwp: 100}
+  - {name: "CSIR",              kwp: 10}
+  - {name: "CSIR Main Admin",   kwp: 20}
+  - {name: "GFZA",              kwp: 120}
+  - {name: "Arizona Ice",       kwp: 20}

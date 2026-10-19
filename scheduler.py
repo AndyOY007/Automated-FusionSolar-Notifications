@@ -37,6 +37,7 @@ from pathlib import Path
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
 
+import storage
 from client import FusionSolarAPIError, build_client_from_env
 from telegram_notify import build_notifier_from_env, format_fleet_snapshot
 
@@ -126,11 +127,14 @@ def run_report_job() -> None:
     started_at = datetime.now(timezone.utc)
     logger.info("Running scheduled fleet report...")
 
+    run_id = storage.start_run(started_at)
+
     try:
         client  = build_client_from_env()
         notifier = build_notifier_from_env()
     except KeyError as exc:
         logger.error("Missing environment variable %s -- check your .env file.", exc)
+        storage.finish_run(run_id, False, error_code="CONFIG", error_detail=f"missing env {exc}")
         return
 
     try:
@@ -143,18 +147,28 @@ def run_report_job() -> None:
         )
     except FusionSolarAPIError as exc:
         logger.error("Fleet snapshot failed (API error %s): %s", exc.fail_code, exc.message)
+        storage.finish_run(run_id, False, error_code=storage.classify_error(exc)[0],
+                           error_detail=storage.classify_error(exc)[1])
         return
     except requests.exceptions.ConnectionError as exc:
         logger.warning("Fleet snapshot failed -- network unreachable (transient). "
                        "Will retry at next scheduled run. Detail: %s", exc)
+        storage.finish_run(run_id, False, error_code=storage.classify_error(exc)[0],
+                           error_detail=storage.classify_error(exc)[1])
         return
-    except requests.exceptions.Timeout:
+    except requests.exceptions.Timeout as exc:
         logger.warning("Fleet snapshot failed -- request timed out. "
                        "Will retry at next scheduled run.")
+        storage.finish_run(run_id, False, error_code="TIMEOUT", error_detail=str(exc)[:300])
         return
     except requests.exceptions.RequestException as exc:
         logger.error("Fleet snapshot failed -- unexpected network error: %s", exc)
+        storage.finish_run(run_id, False, error_code=storage.classify_error(exc)[0],
+                           error_detail=storage.classify_error(exc)[1])
         return
+
+    storage.record_snapshots(run_id, snapshots, plant_names, started_at)
+    storage.finish_run(run_id, True, plants_ok=len(snapshots), plants_total=len(station_codes))
 
     message = format_fleet_snapshot(snapshots, plant_names)
     ok = notifier.send_message(message)
@@ -327,6 +341,13 @@ def build_scheduler() -> BlockingScheduler:
             "Scheduled rule '%s': day_of_week=%s hour=%s minute=%s",
             rule["name"], rule["day_of_week"], rule["hour"], rule["minute"],
         )
+
+    # Daily storage retention (90 days)
+    scheduler.add_job(
+        storage.purge_old,
+        CronTrigger(hour=3, minute=15, timezone="UTC"),
+        id="storage_retention", name="storage_retention",
+    )
 
     # Daily LLM analysis job
     llm_rule = LLM_SCHEDULE_CONFIG

@@ -1,4 +1,20 @@
+# Secrets -- never commit these
 .env
 .nbi_token_cache.json
+
+# Python
 __pycache__/
 *.pyc
+.venv/
+venv/
+*.egg-info/
+
+# Logs
+*.log
+
+# OS cruft
+.DS_Store
+
+.junie
+# Phase 2 local data
+data/
