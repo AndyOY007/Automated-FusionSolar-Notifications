@@ -1,11 +1,15 @@
-  # Installed capacity per plant. Matched to snapshots by id (plantCode, e.g.
-# "NE=58832560") first, then by case-insensitive name. The digest never calls
-# the API, so plants missing here are reported with "kWp not configured".
-# TODO: add the remaining plants (fleet has 9; only 6 known) and their ids.
+# Installed capacity per plant. Matched to snapshots by id (plantCode) first,
+# then by case-insensitive name. The digest never calls the API, so plants
+# missing here are reported with "kWp not configured".
 plants:
-  - {name: "Furniture Depot",   kwp: 50}
-  - {name: "Rocksters Taifa",   kwp: 100}
-  - {name: "CSIR",              kwp: 10}
-  - {name: "CSIR Main Admin",   kwp: 20}
-  - {name: "GFZA",              kwp: 120}
-  - {name: "Arizona Ice",       kwp: 20}
+  - {id: "NE=49730270",  name: "The Furniture Depot",               kwp: 50}
+  - {id: "NE=49729775",  name: "Rocksters Taifa",                   kwp: 100}
+  - {id: "NE=50343216",  name: "CSIR",                              kwp: 10}
+  - {id: "NE=51087822",  name: "CSIR Main Admin",                   kwp: 20}
+  - {id: "NE=50897979",  name: "GFZA",                              kwp: 120}
+  - {id: "NE=50203003",  name: "Arizona Ice",                       kwp: 20}
+  - {id: "NE=100374084", name: "Databank Financial Services",       kwp: 120}
+  - {id: "NE=58832560",  name: "Healthy-Mind International School", kwp: 50}
+  - {id: "NE=106129354", name: "Kingdom Books and Stationery",      kwp: 145}
+  - {id: "NE=80266494",  name: "Kwame Nkrumah Memorial Park",       kwp: 100}
+  - {id: "NE=86458760",  name: "WIRE WEAVING INDUSTRIES",           kwp: 600}

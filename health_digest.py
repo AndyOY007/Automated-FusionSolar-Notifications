@@ -224,7 +224,8 @@ def metrics_at(series: dict, kwp: dict, t: datetime, cfg: dict) -> dict:
         sy = energy / k if (energy is not None and k) else None
         per[pid] = {"energy": energy, "sy": sy, "perf": None, "fleet_rel": None}
 
-    ys = [m["sy"] for m in per.values() if m["sy"] is not None]
+    # Plants producing nothing (offline) must not drag the reference down.
+    ys = [m["sy"] for m in per.values() if m["sy"]]
     median_sy = statistics.median(ys) if ys else None
     hour = minutes_of_day(t) / 60.0
     for pid, m in per.items():
@@ -235,7 +236,7 @@ def metrics_at(series: dict, kwp: dict, t: datetime, cfg: dict) -> dict:
             exp = expected_kwh_to(k, t, cfg)
             if exp > 0:
                 m["perf"] = m["energy"] / exp
-    perfs = [m["perf"] for m in per.values() if m["perf"] is not None]
+    perfs = [m["perf"] for m in per.values() if m["perf"]]
     fleet_perf = statistics.median(perfs) if len(perfs) >= 2 else None
     return {
         "per": per,

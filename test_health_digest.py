@@ -282,3 +282,14 @@ def test_storage_records_runs_failures_and_never_raises(tmp_path, monkeypatch):
     assert storage.start_run() is None
     storage.record_snapshots(None, {}, {})
     storage.finish_run(None, True)
+
+
+def test_offline_plants_do_not_drag_down_the_median(tmp_path):
+    # Two of five plants produce nothing; the healthy three must still read ~1.0.
+    db = build_db(tmp_path, factor=lambda pid, t: 0.0 if pid in ("P4", "P5") else 1.0,
+                  inverters=lambda pid, t: [dict(HEALTHY_INV[0], state_code=40960, online=False)]
+                  if pid in ("P4", "P5") else HEALTHY_INV)
+    d = digest(db, at(12))
+    assert plant(d, "P1")["fleet_relative"] == pytest.approx(1.0, abs=0.05)
+    assert plant(d, "P4")["status"] == "ACTION"
+    assert plant(d, "P1")["status"] == "OK"
