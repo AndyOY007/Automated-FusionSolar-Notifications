@@ -1,0 +1,8 @@
+[Unit]
+Description=Write the FusionSolar health digest for Hermes
+
+[Service]
+Type=oneshot
+User=translight-iot
+WorkingDirectory=/home/translight-iot/Automated-FusionSolar-Notifications
+ExecStart=/home/translight-iot/Automated-FusionSolar-Notifications/.venv/bin/python health_digest.py --since-midnight --out /srv/fusionsolar/digest.json

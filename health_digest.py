@@ -19,6 +19,7 @@ import argparse
 import json
 import logging
 import math
+import os
 import sqlite3
 import statistics
 import sys
@@ -511,6 +512,8 @@ def main() -> int:
     parser.add_argument("--config", default=str(HERE / "health_config.yaml"))
     parser.add_argument("--plants", default=str(HERE / "plants.yaml"))
     parser.add_argument("--pretty", action="store_true")
+    parser.add_argument("--out", help="Write the JSON atomically to this file (world-readable) "
+                                      "instead of stdout.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(levelname)s %(message)s")
 
@@ -530,7 +533,15 @@ def main() -> int:
         if conn:
             conn.close()
 
-    print(json.dumps(digest, indent=2 if args.pretty else None))
+    text = json.dumps(digest, indent=2 if args.pretty else None)
+    if args.out:
+        out = Path(args.out)
+        tmp = out.with_name(out.name + ".tmp")
+        tmp.write_text(text + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, out)  # readers never see a half-written file
+    else:
+        print(text)
     return 0
 
 
