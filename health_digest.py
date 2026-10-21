@@ -533,7 +533,8 @@ def main() -> int:
         if conn:
             conn.close()
 
-    text = json.dumps(digest, indent=2 if args.pretty else None)
+    # The file is read by an LLM tool that truncates long lines, so always indent it.
+    text = json.dumps(digest, indent=2 if (args.pretty or args.out) else None)
     if args.out:
         out = Path(args.out)
         tmp = out.with_name(out.name + ".tmp")
