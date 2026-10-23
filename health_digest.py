@@ -407,6 +407,18 @@ def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, p
                     f"while fleet median is {median_spec_power:.2f} kW/kWp"
                 )
 
+        # --- end of day: a plant that produced almost nothing while the fleet did.
+        # Runs only after the evaluation window, where the live offline/zero
+        # checks no longer apply (they were blind to e.g. an all-day outage seen at 18:05).
+        if mod > win["end_hour"] * 60 and k and m["energy"] is not None \
+                and cur["median_sy"] is not None \
+                and cur["median_sy"] >= cfg["end_of_day_fleet_min_yield"] \
+                and m["energy"] <= cfg["end_of_day_zero_yield"] * k:
+            action.append(
+                f"no energy produced today ({m['energy']:.1f} kWh) while fleet median "
+                f"specific yield is {cur['median_sy']:.2f} kWh/kWp"
+            )
+
         # --- stale plant data
         if fleet_latest is not None:
             gap = (fleet_latest - latest["ts"]).total_seconds() / 60.0

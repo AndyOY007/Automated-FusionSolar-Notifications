@@ -293,3 +293,30 @@ def test_offline_plants_do_not_drag_down_the_median(tmp_path):
     assert plant(d, "P1")["fleet_relative"] == pytest.approx(1.0, abs=0.05)
     assert plant(d, "P4")["status"] == "ACTION"
     assert plant(d, "P1")["status"] == "OK"
+
+
+def test_end_of_day_zero_energy_plant_is_action(tmp_path):
+    # P5 produced nothing all day (and its inverter reads "standby" so the live
+    # offline check, which stops at 17:00, never fired); fleet produced normally.
+    sb = [dict(HEALTHY_INV[0], state_code=40960, online=False)]
+    db = build_db(tmp_path, end=(18, 0), start=(7, 0),
+                  factor=lambda pid, t: 0.0 if pid == "P5" else 1.0,
+                  inverters=lambda pid, t: sb if pid == "P5" else HEALTHY_INV)
+    d = digest(db, at(18, 0))
+    p5 = plant(d, "P5")
+    assert p5["status"] == "ACTION"
+    assert any("no energy produced today" in r for r in p5["reasons"])
+    assert plant(d, "P1")["status"] == "OK"
+
+
+def test_end_of_day_rule_silent_on_a_dark_fleet_and_inside_window(tmp_path):
+    # Fleet-wide cloud: everyone near zero, nobody is singled out.
+    db = build_db(tmp_path, end=(18, 0), factor=lambda pid, t: 0.01)
+    d = digest(db, at(18, 0))
+    assert not any("no energy produced" in r for p in d["plants"] for r in p["reasons"])
+    # Inside the window the rule does not apply (live checks handle it).
+    inside = tmp_path / "inside"
+    inside.mkdir()
+    db2 = build_db(inside, end=(16, 30), factor=lambda pid, t: 0.0 if pid == "P5" else 1.0)
+    d2 = digest(db2, at(16, 30))
+    assert not any("no energy produced" in r for r in plant(d2, "P5")["reasons"])

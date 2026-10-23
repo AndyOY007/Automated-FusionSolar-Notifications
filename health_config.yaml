@@ -16,6 +16,11 @@ zero_power_frac_of_kwp: 0.005  # power <= this fraction of kWp counts as "zero"
 zero_consecutive: 2            # consecutive zero snapshots needed for ACTION
 fleet_producing_frac_of_kwp: 0.05  # fleet median above this = "fleet is producing"
 
+# After eval_window ends: ACTION if a plant's energy <= end_of_day_zero_yield * kWp
+# while the fleet median specific yield is at least end_of_day_fleet_min_yield.
+end_of_day_zero_yield: 0.05     # kWh/kWp
+end_of_day_fleet_min_yield: 0.5  # kWh/kWp
+
 stale_plant_minutes: 45        # plant snapshot older than latest poll by this -> WATCH
 
 # Poller staleness is measured at the last scheduled poll time, so the digest
