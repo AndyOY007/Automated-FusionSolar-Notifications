@@ -1,3 +1,9 @@
+# Runtime dependencies. Not listed: llama-cpp-python, needed only for the optional local LLM
+# report (llm_report.py) and installed separately on the Pi (see that file's docstring); pytest,
+# needed only to run the tests.
+# requests: HTTP to the Huawei API and Telegram (client.py, telegram_notify.py)
 requests>=2.31.0
+# APScheduler: cron-style jobs in scheduler.py
 APScheduler>=3.10.4
+# PyYAML: health_config.yaml and plants.yaml (health_digest.py)
 PyYAML>=6.0

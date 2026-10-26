@@ -1,4 +1,12 @@
 # Copy this file to ".env" and fill in your details.
+# (This file is named "env example", with a space and no leading dot; some script messages call
+# it ".env.example".) The real .env is git-ignored and must never be committed or pasted into
+# chat. The scripts read it themselves (a small loader in each entry point); a variable already
+# set in the real environment takes precedence over the file.
+# Only the variables below are in this template. Optional extras read from the environment:
+#   FS_DB_PATH                  where the poller's SQLite database lives (default data/fleet.db)
+#   FUSIONSOLAR_LLM_MODEL_PATH  GGUF model file for the daily LLM report (llm_report.py)
+# FusionSolar credentials belong only in the poller's environment, never in Hermes's.
 
 # --- FusionSolar Northbound API ----------------------------------------
 # These come from the Northbound API account your company admin creates in
@@ -14,6 +22,8 @@ FUSIONSOLAR_BASE_URL=https://sg5.fusionsolar.huawei.com
 FUSIONSOLAR_USERNAME=your_api_account_username
 
 # Northbound API account password (called "systemCode" by the API)
+# Only one login session is allowed per account, so do not share these credentials with other
+# tools; the token is cached in .nbi_token_cache.json (git-ignored) to avoid logging in again.
 FUSIONSOLAR_SYSTEM_CODE=your_api_account_password
 
 # --- Telegram Bot -------------------------------------------------------
@@ -24,5 +34,7 @@ FUSIONSOLAR_SYSTEM_CODE=your_api_account_password
 #    For group chats the ID will be a negative number.
 # 4. Run: python realtime_status.py --test-telegram  to verify it works.
 
+# TELEGRAM_BOT_TOKEN is the secret bot token; TELEGRAM_CHAT_ID is the chat that receives the
+# reports and alerts (the scheduler, the heartbeat watchdog and --notify all send to it).
 TELEGRAM_BOT_TOKEN=123456789:ABCdefGhIJklmNoPQRstuVWXyz
 TELEGRAM_CHAT_ID=123456789

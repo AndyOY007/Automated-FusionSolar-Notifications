@@ -26,6 +26,16 @@ window -- the underlying limits are tight enough that a second run too
 soon will still 407.
 """
 
+# Role in the project (a comment rather than part of the docstring above, which argparse
+# prints as the --help description). Operator-run entry point: it runs once and exits, and
+# nothing schedules it. The scheduled path is scheduler.py. The docstring's "no
+# scheduling/automation yet" is out of date for the repo as a whole, though it still holds for
+# this script. Each run logs in (or reuses the cached token) and makes the full batched read
+# against the Huawei API: plant list, device list, device data, plant data, alarms. It writes
+# nothing to fleet.db, so those calls count against the same per-account rate limits as the
+# poller without being recorded. Reads FUSIONSOLAR_* (and TELEGRAM_* for --notify) from the
+# environment or the .env file beside this script. Exit code: 0 on success, 1 on any failure.
+
 import argparse
 import json
 import logging
@@ -44,6 +54,10 @@ logger = logging.getLogger("realtime_status")
 
 
 def load_dotenv_if_present():
+    """Load KEY=VALUE lines from the .env file beside this script into os.environ.
+
+    Variables already set in the real environment win (setdefault). Skips blank and #
+    lines, strips surrounding quotes, and does nothing if the file is missing."""
     from pathlib import Path
     import os
 
@@ -59,10 +73,18 @@ def load_dotenv_if_present():
 
 
 def fmt_kw(value):
+    """Format a kW reading to two decimals, or "n/a" when it is None (no reading)."""
     return "n/a" if value is None else f"{value:.2f} kW"
 
 
 def print_snapshot(plant_name: str, snapshot: dict) -> None:
+    """Print one plant's snapshot (a get_fleet_snapshot() entry) as a readable block.
+
+    Powers are kW. Grid: negative = importing, positive = exporting. Battery: positive =
+    charging (unverified). Load is the derived estimate, not a metered value. Alarm times are
+    shown in UTC from the alarm's `raiseTime` (epoch milliseconds); the lookup is
+    snapshot['active_alarms'][n]['raiseTime'] with no default, so an alarm without it raises
+    KeyError. Prints to stdout only."""
     print(f"\n=== {plant_name}  ({snapshot['stationCode']}) ===")
     print(f"  Plant health      : {snapshot['plant_health']}")
     print(f"  PV production     : {fmt_kw(snapshot['pv_power_kw'])}")
@@ -76,6 +98,7 @@ def print_snapshot(plant_name: str, snapshot: dict) -> None:
         if dev.get("status") == "n/a":
             print(f"    - {dev['devName']:25} [{dev['label']}] not monitored via real-time API")
             continue
+        # online is True / False / None (None = the device did not report a run state)
         online = dev.get("online")
         online_str = "ONLINE" if online else ("OFFLINE" if online is False else "unknown")
         extra = f", {dev['inverter_state']}" if dev.get("inverter_state") else ""
@@ -95,6 +118,12 @@ def print_snapshot(plant_name: str, snapshot: dict) -> None:
 
 
 def main() -> int:
+    """Parse arguments, take one batched fleet snapshot and print and/or send it.
+
+    Returns: 0 on success; 1 for missing environment variables, a failed login, plant list
+    or snapshot call (FusionSolarAPIError), an unknown --plant code, or a failed Telegram
+    send. requests network exceptions are not caught here and end the run with a traceback.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--plant",
@@ -128,7 +157,7 @@ def main() -> int:
 
     load_dotenv_if_present()
 
-    # --test-telegram: verify credentials and exit without touching FusionSolar
+    # Mode 1 -- --test-telegram: verify credentials and exit without touching FusionSolar
     if args.test_telegram:
         try:
             notifier = build_notifier_from_env()
@@ -140,6 +169,8 @@ def main() -> int:
         ok = notifier.test_connection()
         return 0 if ok else 1
 
+    # Mode 2 -- snapshot. Stage 1: build the client from FUSIONSOLAR_* and log in. (The message
+    # below says ".env.example"; the template in this repo is the file named "env example".)
     try:
         client = build_client_from_env()
     except KeyError as exc:
@@ -160,6 +191,8 @@ def main() -> int:
 
     plant_by_code = {p["plantCode"]: p for p in all_plants}
 
+    # Stage 2: choose the plants -- those named with --plant (each must exist on the account),
+    # otherwise every plant. The plant list is fetched either way, to get names.
     if args.plants:
         targets = []
         for code in args.plants:
@@ -179,17 +212,21 @@ def main() -> int:
         logger.error("Fleet snapshot failed: %s", exc)
         return 1
 
+    # Stage 3: pair each snapshot with its plant name: {plantCode: {plantName, snapshot}}.
     results = {
         code: {"plantName": plant_by_code[code]["plantName"], "snapshot": snapshot}
         for code, snapshot in snapshots.items()
     }
 
+    # Stage 4: output. --json prints the whole result, including each device's raw dataItemMap.
     if args.json:
         print(json.dumps(results, indent=2, default=str))
     else:
         for code, entry in results.items():
             print_snapshot(entry["plantName"], entry["snapshot"])
 
+    # Stage 5 (optional): send the same snapshot to Telegram as the scheduler's report.
+    # A missing Telegram variable is detected only here, after the snapshot was printed.
     if args.notify:
         try:
             notifier = build_notifier_from_env()

@@ -1,3 +1,6 @@
+# One-shot job started by fusionsolar-heartbeat.timer. Runs heartbeat.py, which checks the
+# poller's database read-only and sends a Telegram alert (token from the checkout's .env) only
+# when the poller has gone quiet or keeps failing. No Huawei API call.
 [Unit]
 Description=FusionSolar poller heartbeat (watchdog)
 After=network-online.target

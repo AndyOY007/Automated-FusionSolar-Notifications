@@ -1,3 +1,8 @@
+# One-shot job started by fusionsolar-digest.timer. Runs health_digest.py, which reads the
+# poller's SQLite database read-only (no Huawei API call, no credentials needed) and writes the
+# JSON digest the Hermes cron job reads. Runs as the poller's user so it can read the database;
+# --out writes the file atomically and makes it world-readable, so the separate hermes user
+# can read it without access to anything else of this user's.
 [Unit]
 Description=Write the FusionSolar health digest for Hermes
 
@@ -5,4 +10,5 @@ Description=Write the FusionSolar health digest for Hermes
 Type=oneshot
 User=translight-iot
 WorkingDirectory=/home/translight-iot/Automated-FusionSolar-Notifications
+# The path below is the deployment checkout on the Pi; --since-midnight is accepted but has no effect.
 ExecStart=/home/translight-iot/Automated-FusionSolar-Notifications/.venv/bin/python health_digest.py --since-midnight --out /srv/fusionsolar/digest.json

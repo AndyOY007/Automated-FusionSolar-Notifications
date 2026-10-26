@@ -1,9 +1,11 @@
+# Starts fusionsolar-digest.service (same name, so no Unit= line is needed).
 [Unit]
 Description=Refresh the health digest 5 min before each Hermes run
 
 [Timer]
 # Hermes runs at :10 of these hours; the digest is written at :05, after the :00 poll finished.
 OnCalendar=*-*-* 08,10,12,14,16,18:05:00
+# Persistent=false: a run missed while the Pi was off is not replayed; the next slot comes soon.
 Persistent=false
 
 [Install]

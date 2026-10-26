@@ -5,6 +5,13 @@ network access to the real FusionSolar domain (which this sandbox can't
 reach anyway).
 
 Run: python3 mock_logic_test.py
+
+Also collected by pytest (each test_* function is independent). No test touches the network
+or the real token cache: HTTP is replaced by patching `client.session.post` with canned
+responses from fake_response(), and each client gets its own token cache file in a temporary
+directory. The canned bodies use made-up plant codes (NE=1, NE=2), device ids and credentials.
+When a test supplies several responses through `side_effect`, the order is the order of the
+client's HTTP calls, so those lists also pin down which calls are made and in what sequence.
 """
 
 import json
@@ -16,6 +23,8 @@ from client import FusionSolarNBIClient, FusionSolarAPIError
 
 
 def fake_response(json_body, headers=None, cookies=None, status_code=200):
+    """A stand-in for requests.Response: .json() returns `json_body`; .headers, .cookies and
+    .status_code are as given; .raw.headers.get_all() returns None (no raw Set-Cookie)."""
     resp = MagicMock()
     resp.status_code = status_code
     resp.json.return_value = json_body
@@ -27,6 +36,8 @@ def fake_response(json_body, headers=None, cookies=None, status_code=200):
 
 
 def test_login_extracts_token_from_header_and_caches():
+    """Login makes one POST, takes the token from the lower-case `xsrf-token` response header,
+    and writes it to the cache file."""
     with tempfile.TemporaryDirectory() as tmp:
         cache_path = Path(tmp) / "token.json"
         client = FusionSolarNBIClient(
@@ -53,6 +64,8 @@ def test_login_extracts_token_from_header_and_caches():
 
 
 def test_reuses_cached_token_without_relogin():
+    """A client built over a cache file with a just-issued token loads it, and login() then
+    returns it without any network call (the single-session protection)."""
     with tempfile.TemporaryDirectory() as tmp:
         cache_path = Path(tmp) / "token.json"
         cache_path.write_text(json.dumps({"token": "cached-tok", "obtained_at": __import__("time").time()}))
@@ -73,6 +86,8 @@ def test_reuses_cached_token_without_relogin():
 
 
 def test_305_triggers_single_relogin_and_retry():
+    """failCode 305 on a data call causes exactly one forced re-login and one retry: three
+    POSTs in all (failed call, login, repeated call), ending with the new token held."""
     with tempfile.TemporaryDirectory() as tmp:
         cache_path = Path(tmp) / "token.json"
         client = FusionSolarNBIClient(
@@ -105,6 +120,7 @@ def test_305_triggers_single_relogin_and_retry():
         )
 
         # First call fails with 305, then login succeeds, then retry succeeds
+        # (the list order is the order of the client's POSTs)
         with patch.object(client.session, "post", side_effect=[stations_fail, login_ok, stations_ok]) as mock_post:
             body = client.get_plant_list(page_no=1)
             assert body["data"]["list"][0]["plantCode"] == "NE=1"
@@ -114,6 +130,7 @@ def test_305_triggers_single_relogin_and_retry():
 
 
 def test_get_all_plants_pagination():
+    """get_all_plants() follows pageCount: two pages give two POSTs and one flat list in order."""
     with tempfile.TemporaryDirectory() as tmp:
         cache_path = Path(tmp) / "token.json"
         client = FusionSolarNBIClient(
@@ -160,6 +177,8 @@ def test_get_all_plants_pagination():
 
 
 def test_unrecoverable_error_raises():
+    """A failCode that is not 305/407/429 raises FusionSolarAPIError carrying that code. (20400
+    is really a login-credentials code; here it is just an arbitrary unhandled one.)"""
     with tempfile.TemporaryDirectory() as tmp:
         cache_path = Path(tmp) / "token.json"
         client = FusionSolarNBIClient(
@@ -182,6 +201,9 @@ def test_unrecoverable_error_raises():
 
 
 def test_plant_snapshot_combines_inverter_and_power_sensor():
+    """get_plant_snapshot() for one plant: inverter in kW (12.5), grid meter in W (3000 -> 3.0 kW,
+    positive = exporting), so load = 12.5 - 3.0 = 9.5 kW; the dongle (device type 62) is listed as
+    unmonitored; plant health 3 reads "Healthy"."""
     with tempfile.TemporaryDirectory() as tmp:
         cache_path = Path(tmp) / "token.json"
         client = FusionSolarNBIClient(
@@ -234,12 +256,14 @@ def test_plant_snapshot_combines_inverter_and_power_sensor():
 
         # Order matters: get_device_list, then getDevRealKpi per type
         # (dict iteration order = insertion order = 1, 47, 62), then plant
-        # real kpi, then alarms.
+        # real kpi, then alarms. Type 62 is not in DEVICE_TYPE_REGISTRY, so it makes no call:
+        # five responses cover the five calls.
         with patch.object(
             client.session,
             "post",
             side_effect=[device_list_resp, inverter_kpi_resp, sensor_kpi_resp, plant_health_resp, alarms_resp],
         ):
+            # Per-plant version: the inverter reports kW, the grid meter reports W.
             snapshot = client.get_plant_snapshot("NE=1")
 
         assert snapshot["pv_power_kw"] == 12.5
@@ -255,6 +279,9 @@ def test_plant_snapshot_combines_inverter_and_power_sensor():
 
 
 def test_active_alarms_filters_to_active_status():
+    """Despite its name, this checks only that get_active_alarms() sends the documented payload
+    (stationCodes, beginTime, endTime, language) and returns the alarm rows unchanged. The
+    filtering to status == 1 happens in the snapshot methods, not in get_active_alarms()."""
     with tempfile.TemporaryDirectory() as tmp:
         cache_path = Path(tmp) / "token.json"
         client = FusionSolarNBIClient(
@@ -351,8 +378,10 @@ def test_fleet_snapshot_batches_across_plants_in_fixed_call_count():
         ) as mock_post:
             snapshots = client.get_fleet_snapshot(["NE=1", "NE=2"])
             # Exactly 5 HTTP calls for 2 plants -- this is the whole point.
+        # (device list, inverters, power sensors, plant health, alarms)
             assert mock_post.call_count == 5, mock_post.call_count
 
+        # Sensors report W: -500 W -> -0.5 kW (importing) and 1000 W -> 1.0 kW (exporting).
         assert snapshots["NE=1"]["pv_power_kw"] == 5.0
         assert snapshots["NE=1"]["grid_power_kw"] == -0.5
         assert snapshots["NE=1"]["load_estimate_kw"] == 5.5  # 5.0 - (-0.5): negative grid = importing
@@ -364,6 +393,8 @@ def test_fleet_snapshot_batches_across_plants_in_fixed_call_count():
 
 
 def test_post_actually_retries_on_407_not_just_sleeps():
+    """Regression: on failCode 407 _post() waits and then really repeats the request (two
+    POSTs, one sleep). time.sleep is patched out so the test is instant."""
     with tempfile.TemporaryDirectory() as tmp:
         cache_path = Path(tmp) / "token.json"
         client = FusionSolarNBIClient(

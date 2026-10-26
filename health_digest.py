@@ -13,6 +13,24 @@ Exit code is 0 even when plants are unhealthy. Logs go to stderr.
 All times are UTC, which equals Africa/Accra (no DST).
 """
 
+# Role in the project (a comment, since argparse prints the docstring as --help text). The
+# decision layer of phase 2: it turns the poller's SQLite history (storage.py, opened
+# read-only) into one JSON health document, applying the thresholds in health_config.yaml and
+# the plant sizes in plants.yaml. It never calls the Huawei API and holds no credentials.
+# Run by deploy/fusionsolar-digest.service on a timer with --out, which writes the file the
+# Hermes cron job reads; heartbeat.py imports parse_ts, iso, load_yaml, load_runs and
+# poller_state from here.
+#
+# Plant status: ACTION (needs a person), WATCH (soft concern), OK, or UNKNOWN (poller data is
+# stale so nothing is judged). Hard conditions (inverter fault, all inverters offline, serious
+# alarm, zero output while the fleet produces, no energy at all by the end of the day) give
+# ACTION. Soft conditions (yield low against the fleet median or against the expected curve)
+# give WATCH only when they held at two evaluations at least 30 minutes apart.
+#
+# Units and conventions: power kW, energy kWh, specific yield kWh/kWp, ratios as fractions.
+# Snapshots are taken by the poller every 30 minutes on weekdays and hourly at weekends
+# (scheduler.py), so "consecutive snapshots" means consecutive polls.
+
 from __future__ import annotations
 
 import argparse
@@ -34,8 +52,8 @@ import storage
 logger = logging.getLogger("health_digest")
 
 HERE = Path(__file__).parent
-SEVERITY = {1: "Critical", 2: "Major", 3: "Minor", 4: "Warning"}
-RANK = {"OK": 0, "WATCH": 1, "ACTION": 2}
+SEVERITY = {1: "Critical", 2: "Major", 3: "Minor", 4: "Warning"}  # alarm `lev` -> text
+RANK = {"OK": 0, "WATCH": 1, "ACTION": 2}  # not referenced elsewhere in this repo
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -43,24 +61,31 @@ RANK = {"OK": 0, "WATCH": 1, "ACTION": 2}
 # ─────────────────────────────────────────────────────────────────────
 
 def parse_ts(text: str) -> datetime:
+    """Parse "YYYY-MM-DDTHH:MM:SS" with an optional trailing "Z" or fractional seconds into a
+    UTC-aware datetime. Raises ValueError for any other format."""
     return datetime.strptime(text.replace("Z", "").split(".")[0], "%Y-%m-%dT%H:%M:%S").replace(
         tzinfo=timezone.utc
     )
 
 
 def iso(dt: Optional[datetime]) -> Optional[str]:
+    """Format `dt` as "YYYY-MM-DDTHH:MM:SSZ" (the storage format); None stays None. No time
+    zone conversion: pass UTC."""
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt else None
 
 
 def minutes_of_day(dt: datetime) -> float:
+    """Minutes since midnight of `dt`'s own clock (fractional seconds included)."""
     return dt.hour * 60 + dt.minute + dt.second / 60.0
 
 
 def r(value: Optional[float], nd: int = 2) -> Optional[float]:
+    """round(value, nd), keeping None as None (used for every number in the output JSON)."""
     return None if value is None else round(value, nd)
 
 
 def load_yaml(path: Path) -> dict:
+    """Parse a YAML file with yaml.safe_load; an empty file gives {}."""
     with open(path) as fh:
         return yaml.safe_load(fh) or {}
 
@@ -71,7 +96,19 @@ def load_yaml(path: Path) -> dict:
 
 def last_scheduled_poll(now: datetime, cfg: dict) -> tuple:
     """Most recent scheduled poll time <= now, plus the stale threshold (min)
-    for that day type. Mirrors SCHEDULE_CONFIG in scheduler.py."""
+    for that day type. Mirrors SCHEDULE_CONFIG in scheduler.py.
+
+    Used so that staleness is measured against when a poll was last due, not against the
+    clock: overnight, or on a weekend morning before polling starts, a poll from the end of the
+    previous polling day is not "stale".
+
+    Args:
+        now: current time (UTC).
+        cfg: the health_config.yaml dict; uses poll_schedule.weekday / .weekend, each with the
+            first and last hour, the minute step and stale_minutes.
+
+    Returns: (datetime of the last scheduled poll, stale threshold in minutes for that day).
+    Looks back up to three days; if none is found, returns (now, the weekday threshold)."""
     sched = cfg["poll_schedule"]
     for back in range(0, 4):
         day = (now - timedelta(days=back)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -90,7 +127,21 @@ def last_scheduled_poll(now: datetime, cfg: dict) -> tuple:
 
 
 def poller_state(runs: list, now: datetime, cfg: dict) -> dict:
-    """runs: poll_runs rows (dicts), newest first."""
+    """Summarise the poller's health from its recent poll_runs rows.
+
+    Args:
+        runs: poll_runs rows as dicts (ts_utc, success, error_code), newest first (load_runs).
+        now: current time (UTC).
+        cfg: health_config.yaml dict (consecutive_failures, poll_schedule).
+
+    Returns: {data_stale, all_failed, stale_reason, last_success_utc, recent_failures,
+    last_error_code}. data_stale is True when there was never a successful poll, the last
+    success is older than the last scheduled poll minus its stale threshold, or the last
+    `consecutive_failures` finished polls all failed (all_failed). last_error_code is
+    "INCOMPLETE" for a failed run that never recorded a code (e.g. the poller died mid-run).
+    """
+    # A run row stays success=0 with no error code while the poll is still running, so such
+    # a row younger than 10 minutes is skipped as "in progress" rather than counted as a failure.
     finished = []
     for run in runs:
         ts = parse_ts(run["ts_utc"])
@@ -133,11 +184,18 @@ def poller_state(runs: list, now: datetime, cfg: dict) -> dict:
 # ─────────────────────────────────────────────────────────────────────
 
 def expected_total_kwh(kwp: float, cfg: dict) -> float:
+    """Expected whole-day energy in kWh: kWp x peak sun hours x system efficiency (the same
+    0.80 / 4.5 basis as daily_summary.py, read from health_config.yaml here)."""
     return kwp * cfg["psh"] * cfg["efficiency"]
 
 
 def expected_kwh_to(kwp: float, t: datetime, cfg: dict) -> float:
-    """Half-sine daylight shape; full-day integral = kWp * PSH * efficiency."""
+    """Half-sine daylight shape; full-day integral = kWp * PSH * efficiency.
+
+    Returns the energy (kWh) a healthy plant of `kwp` should have produced from the start of
+    daylight until time `t`: 0 before daylight.start_hour, the full-day total from
+    daylight.end_hour, and in between the integral of a half-sine power curve, which is
+    (1 - cos(pi * x)) / 2 of the total at fraction x of the day."""
     h0, h1 = cfg["daylight"]["start_hour"], cfg["daylight"]["end_hour"]
     hour = minutes_of_day(t) / 60.0
     if hour <= h0:
@@ -149,6 +207,13 @@ def expected_kwh_to(kwp: float, t: datetime, cfg: dict) -> float:
 
 
 def integrate_kwh(rows: list) -> Optional[float]:
+    """Energy in kWh from a plant's power readings (kW) by the trapezoid rule.
+
+    Args:
+        rows: series entries with "ts" (datetime) and "power" (kW or None), oldest first.
+
+    Returns None with fewer than two readings. A gap longer than two hours between neighbours
+    is not bridged (contributes nothing), so an outage is not filled with invented energy."""
     pts = [(x["ts"], x["power"]) for x in rows if x["power"] is not None]
     if len(pts) < 2:
         return None
@@ -161,6 +226,12 @@ def integrate_kwh(rows: list) -> Optional[float]:
 
 
 def energy_today(rows: list) -> Optional[float]:
+    """A plant's energy so far today in kWh: the API's own day_energy counter if it looks
+    trustworthy, otherwise integrated from power.
+
+    The counter is used when its latest value is within 0.5 kWh of its maximum today. A lower
+    latest value means it reset (or went backwards) mid-day, so the power is integrated
+    instead. None if neither source has data."""
     vals = [x["day_energy"] for x in rows if x["day_energy"] is not None]
     if vals:
         if vals[-1] >= max(vals) - 0.5:
@@ -174,6 +245,8 @@ def energy_today(rows: list) -> Optional[float]:
 # ─────────────────────────────────────────────────────────────────────
 
 def load_runs(conn: sqlite3.Connection, now: datetime) -> list:
+    """The 50 most recent poll_runs rows at or before `now`, newest first, as plain dicts
+    (id, ts_utc, success, error_code)."""
     cur = conn.execute(
         "SELECT id, ts_utc, success, error_code FROM poll_runs "
         "WHERE ts_utc <= ? ORDER BY ts_utc DESC, id DESC LIMIT 50", (iso(now),)
@@ -182,6 +255,12 @@ def load_runs(conn: sqlite3.Connection, now: datetime) -> list:
 
 
 def load_series(conn: sqlite3.Connection, midnight: datetime, now: datetime) -> dict:
+    """Today's readings per plant, from successful polls only.
+
+    Returns: {plant_id: [entry, ...]} with entries oldest first, each {ts (datetime), name,
+    power (kW, the plant's PV power), day_energy (kWh counter), grid (kW, negative = importing),
+    inverters (list of the stored inverter dicts), alarms (list of the stored alarm dicts)}.
+    A plant with no successful snapshot in the window is absent."""
     cur = conn.execute(
         "SELECT s.ts_utc, s.plant_id, s.plant_name, s.active_power_kw, s.day_energy_kwh, "
         "s.grid_power_kw, s.inverter_states, s.alarms FROM snapshots s "
@@ -203,6 +282,8 @@ def load_series(conn: sqlite3.Connection, midnight: datetime, now: datetime) -> 
 
 
 def match_kwp(plant_id: str, name: str, plants_cfg: dict) -> Optional[float]:
+    """Installed kWp of a plant from plants.yaml: matched by id first, then by case-insensitive
+    name. None if the plant is not configured (its yield checks are then skipped)."""
     for p in plants_cfg.get("plants", []):
         if p.get("id") and p["id"] == plant_id:
             return float(p["kwp"])
@@ -217,6 +298,15 @@ def match_kwp(plant_id: str, name: str, plants_cfg: dict) -> Optional[float]:
 # ─────────────────────────────────────────────────────────────────────
 
 def metrics_at(series: dict, kwp: dict, t: datetime, cfg: dict) -> dict:
+    """Yield metrics for every plant as they stood at time `t`, using only readings up to `t`.
+
+    Called for "now" and again for the earlier time that soft conditions must also have held.
+
+    Returns: {per: {plant_id: {energy kWh, sy (specific yield kWh/kWp), perf (energy divided
+    by the expected curve so far), fleet_rel (sy / fleet median sy)}}, median_sy, fleet_perf
+    (median perf, needs two plants), weather (fleet_perf below weather_fleet_ratio, i.e. the
+    whole fleet is low and the cause is probably cloud)}. Any value may be None.
+    """
     per: dict = {}
     for pid, rows in series.items():
         upto = [x for x in rows if x["ts"] <= t]
@@ -225,9 +315,12 @@ def metrics_at(series: dict, kwp: dict, t: datetime, cfg: dict) -> dict:
         sy = energy / k if (energy is not None and k) else None
         per[pid] = {"energy": energy, "sy": sy, "perf": None, "fleet_rel": None}
 
-    # Plants producing nothing (offline) must not drag the reference down.
+    # Reference yield: median specific yield across plants. Plants at zero are left out (the
+    # truthiness test), so offline plants do not drag the reference down.
     ys = [m["sy"] for m in per.values() if m["sy"]]
     median_sy = statistics.median(ys) if ys else None
+    # perf (actual vs expected so far) is computed from 09:00 on; this 9 is hard-coded here,
+    # while whether it is judged is governed by perf_ratio_after_hour in soft_flags().
     hour = minutes_of_day(t) / 60.0
     for pid, m in per.items():
         if m["sy"] is not None and median_sy:
@@ -248,7 +341,17 @@ def metrics_at(series: dict, kwp: dict, t: datetime, cfg: dict) -> dict:
 
 
 def soft_flags(m: dict, t: datetime, cfg: dict, weather: bool) -> dict:
-    """Which soft yield conditions hold for one plant's metrics at time t."""
+    """Which soft yield conditions hold for one plant's metrics at time t.
+
+    Args:
+        m: one plant's entry from metrics_at()["per"].
+        t: evaluation time; both conditions need t inside eval_window (inclusive).
+        cfg: health_config.yaml dict.
+        weather: True if the whole fleet is low, which suppresses the "perf" condition.
+
+    Returns: {"fleet_rel": bool, "perf": bool}. fleet_rel: yield below fleet_relative_watch of
+    the fleet median, judged from fleet_relative_after_hour. perf: energy below
+    perf_ratio_watch of the expected curve, judged from perf_ratio_after_hour."""
     mod = minutes_of_day(t)
     win = cfg["eval_window"]
     in_window = win["start_hour"] * 60 <= mod <= win["end_hour"] * 60
@@ -265,7 +368,11 @@ def soft_flags(m: dict, t: datetime, cfg: dict, weather: bool) -> dict:
 def prior_time(now: datetime, after_hour: int, cfg: dict) -> Optional[datetime]:
     """Time of the previous evaluation for a soft condition. Clamped to the
     first moment the condition is evaluated; None if that is too recent to
-    count as a separate evaluation."""
+    count as a separate evaluation.
+
+    This is what makes soft conditions need persistence: now is compared with the evaluation
+    `persistence_minutes` earlier, but never before `after_hour` today, and only if that is at
+    least 30 minutes ago."""
     prior = now - timedelta(minutes=cfg["persistence_minutes"])
     earliest = now.replace(hour=after_hour, minute=0, second=0, microsecond=0)
     if prior < earliest:
@@ -278,6 +385,13 @@ def prior_time(now: datetime, after_hour: int, cfg: dict) -> Optional[datetime]:
 # ─────────────────────────────────────────────────────────────────────
 
 def classify_inverter(inv: dict, cfg: dict) -> str:
+    """Classify one stored inverter dict as "fault", "offline", "null_state" or "running".
+
+    fault: state code in fault_state_codes. offline: reported offline, or state code in
+    offline_state_codes. null_state: neither a state code nor an online flag was reported.
+    Anything else is "running". The standby state codes (0-3 and 40960) are in neither code
+    list, so a standby inverter that is not also reported offline counts as running, not as a
+    fault or an outage."""
     code, online = inv.get("state_code"), inv.get("online")
     if code in cfg["fault_state_codes"]:
         return "fault"
@@ -289,6 +403,9 @@ def classify_inverter(inv: dict, cfg: dict) -> str:
 
 
 def summarise_alarms(raw_alarms: list) -> list:
+    """Reduce stored alarm dicts to [{name, severity (text), level (int or None), since (ISO
+    UTC from the alarm's raiseTime in epoch ms, or None)}]. An unknown `lev` keeps its raw
+    value as the severity text."""
     out = []
     for a in raw_alarms:
         lev = a.get("lev")
@@ -317,11 +434,25 @@ def summarise_alarms(raw_alarms: list) -> list:
 # ─────────────────────────────────────────────────────────────────────
 
 def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, plants_cfg: dict) -> dict:
+    """Evaluate the whole fleet at `now` and return the digest dict (the JSON document).
+
+    Args:
+        conn: read-only connection to fleet.db, or None when the database is missing (the
+            poller is then reported as having no successful poll).
+        now: evaluation time (UTC); the window is midnight UTC to now.
+        cfg: health_config.yaml dict; plants_cfg: plants.yaml dict.
+
+    Returns: {generated_at_utc, window, data_stale, poller, fleet {status, totals, counts},
+    plants [per-plant dicts with status, reasons, notes, energy, peak, inverter counts,
+    alarms]}. A plant's "reasons" are the ACTION then WATCH strings that decided its status;
+    "notes" are observations that do not change it. Pure apart from reading the database.
+    """
     midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
     runs = load_runs(conn, now) if conn else []
     poller = poller_state(runs, now, cfg)
     series = load_series(conn, midnight, now) if conn else {}
 
+    # Stage 1 -- plant names and kWp, and configured plants with no snapshot today.
     names = {pid: rows[-1]["name"] for pid, rows in series.items()}
     kwp = {pid: match_kwp(pid, names[pid], plants_cfg) for pid in series}
     # configured plants that never appeared today (matched by name only)
@@ -331,6 +462,9 @@ def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, p
         if p.get("id") not in series and p.get("name", "").strip().lower() not in seen_names
     ]
 
+    # Stage 2 -- fleet-level context: metrics now, whether we are inside the evaluation window,
+    # the metrics at the earlier evaluation time for each soft condition, and whether the
+    # fleet is producing at all right now (median of latest power per kWp).
     cur = metrics_at(series, kwp, now, cfg)
     weather = cur["weather"]
     fleet_latest = max((rows[-1]["ts"] for rows in series.values()), default=None)
@@ -353,6 +487,8 @@ def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, p
     fleet_producing = bool(spec_power) and statistics.median(spec_power) > cfg["fleet_producing_frac_of_kwp"]
     median_spec_power = statistics.median(spec_power) if spec_power else None
 
+    # Stage 3 -- judge each plant. Conditions that add to `action` are hard (-> ACTION);
+    # those that add to `watch` are soft (-> WATCH); `notes` never change the status.
     plants_out = []
     for pid, rows in sorted(series.items(), key=lambda kv: names[kv[0]].lower()):
         latest = rows[-1]
@@ -365,11 +501,13 @@ def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, p
         if k is None:
             notes.append("kWp not configured; yield checks skipped")
 
-        # --- peak
+        # --- peak (highest recorded power today, for the narrative only)
         powered = [x for x in rows if x["power"] is not None]
         peak = max(powered, key=lambda x: x["power"]) if powered else None
 
-        # --- inverters
+        # --- inverters (latest snapshot): a fault is always ACTION; the offline checks apply only
+        # inside the evaluation window, because inverters sleep outside it. All offline = ACTION,
+        # some offline = WATCH.
         counts = {"running": 0, "offline": 0, "fault": 0, "null_state": 0}
         for inv in latest["inverters"]:
             counts[classify_inverter(inv, cfg)] += 1
@@ -385,7 +523,8 @@ def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, p
                 if counts["null_state"]:
                     watch.append(f"inverters with no state reported: {counts['null_state']} of {total_inv}")
 
-        # --- alarms
+        # --- alarms (latest snapshot): Critical/Major -> ACTION, Minor -> WATCH, Warning is listed
+        # in the output but does not affect status.
         alarms = summarise_alarms(latest["alarms"])
         crit = [a for a in alarms if a["level"] in (1, 2)]
         minor = [a for a in alarms if a["level"] == 3]
@@ -395,7 +534,9 @@ def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, p
         if minor:
             watch.append("active minor alarm: {}".format("; ".join(sorted({str(a["name"]) for a in minor}))))
 
-        # --- zero output while the fleet produces
+        # --- zero output while the fleet produces: the last `zero_consecutive` snapshots are all
+        # at or below zero_power_frac_of_kwp x kWp (0.05 kW if the kWp is unknown), all inside
+        # the evaluation window.
         n = cfg["zero_consecutive"]
         if in_window and fleet_producing and len(rows) >= n:
             zero_limit = (cfg["zero_power_frac_of_kwp"] * k) if k else 0.05
@@ -419,13 +560,15 @@ def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, p
                 f"specific yield is {cur['median_sy']:.2f} kWh/kWp"
             )
 
-        # --- stale plant data
+        # --- stale plant data: this plant's latest snapshot is much older than the fleet's latest
         if fleet_latest is not None:
             gap = (fleet_latest - latest["ts"]).total_seconds() / 60.0
             if gap > cfg["stale_plant_minutes"]:
                 watch.append(f"no data for {int(gap)} min while other plants report")
 
-        # --- soft yield conditions, require persistence
+        # --- soft yield conditions, require persistence: a condition holding now becomes WATCH
+        # only if it also held at the earlier evaluation; otherwise it is a note
+        # "(awaiting second evaluation)".
         now_flags = soft_flags(m, now, cfg, weather)
         for key, prior, prior_t, msg in (
             ("fleet_rel", prior_fr, prior_fr_t,
@@ -444,6 +587,7 @@ def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, p
         if weather and in_window:
             notes.append("fleet-wide low output")
 
+        # Final status. If the poller itself is stale, none of the above can be trusted.
         if poller["data_stale"]:
             status, reasons = "UNKNOWN", ["poller data is stale; plant not judged"]
         else:
@@ -468,6 +612,7 @@ def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, p
             "last_good_snapshot_age_min": int((now - latest["ts"]).total_seconds() / 60),
         })
 
+    # Stage 4 -- configured plants that produced no snapshot today are listed too.
     for p in missing_cfg:
         plants_out.append({
             "plant_id": p.get("id"), "name": p["name"], "kwp": float(p["kwp"]),
@@ -479,6 +624,8 @@ def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, p
             "alarms": [], "last_good_snapshot_age_min": None,
         })
 
+    # Stage 5 -- fleet totals. The fleet status is the worst plant status (UNKNOWN when the
+    # poller is stale). Fleet specific yield counts only plants with a known kWp.
     counts = {s: sum(1 for p in plants_out if p["status"] == s) for s in ("OK", "WATCH", "ACTION")}
     if poller["data_stale"]:
         fleet_status = "UNKNOWN"
@@ -517,6 +664,14 @@ def build_digest(conn: Optional[sqlite3.Connection], now: datetime, cfg: dict, p
 
 
 def main() -> int:
+    """Build the digest for `now` and print it, or write it to --out.
+
+    Returns 0 even when plants are unhealthy. --since-midnight is accepted but has no effect
+    (the window is always from 00:00 UTC). A missing or unreadable database (sqlite3
+    OperationalError) produces a digest with an unavailable poller and last_error_code NO_DB
+    instead of failing; other errors, such as a bad config file, propagate. With --out the
+    file is written indented, to a temporary file first and then renamed over the target, and is
+    made world-readable (mode 644) so the separate Hermes user can read it."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--since-midnight", action="store_true", help="Window from 00:00 UTC (default).")
     parser.add_argument("--now", help="ISO timestamp to evaluate at (for tests).")

@@ -2,8 +2,13 @@
 """
 Quick smoke test for the FusionSolar Northbound API client.
 
+Not an automated test: it is a manual script that makes live calls (pytest finds no test
+functions in it, and it needs real credentials). The automated offline tests are
+mock_logic_test.py and test_health_digest.py.
+
 Usage:
-    1. Copy ..env to .env and fill in your Northbound API account
+    1. Copy the template file "env example" (the docstring originally said "..env", a name
+       that does not exist in this repo) to .env and fill in your Northbound API account
        details (these are NOT your personal FusionSolar login -- see
        "Obtaining an Account" in the NBI Reference, section 3.2.1).
     2. pip install -r requirements.txt
@@ -18,6 +23,9 @@ What it does:
 It deliberately does NOT call logout() at the end, so the token stays
 valid for reuse on your next run -- remember the account allows only one
 active session at a time.
+
+The output includes the raw device list and plant KPIs for the first plant: plant names,
+device serial numbers and station codes. Do not paste it into public places unredacted.
 """
 
 import json
@@ -52,6 +60,13 @@ def load_dotenv_if_present():
 
 
 def main() -> int:
+    """Run the smoke test: login, plant list, then device list and real-time plant data for
+    the first plant only.
+
+    Returns: 0 if it got as far as the plant list (an empty list is reported but still 0;
+    failures of the last two calls are logged, not returned); 1 for missing variables, a failed
+    login or a failed plant list. Only FusionSolarAPIError is caught; network errors raise.
+    """
     load_dotenv_if_present()
 
     try:
@@ -73,7 +88,7 @@ def main() -> int:
         )
         return 1
 
-    # --- Plant list ---------------------------------------------------
+    # --- Plant list -- the plants this Northbound account is bound to. ----------
     logger.info("Fetching plant list...")
     try:
         plants = client.get_all_plants()
@@ -93,6 +108,7 @@ def main() -> int:
     for p in plants:
         print(f"  - {p['plantName']!r:30} plantCode={p['plantCode']}  capacity={p.get('capacity')} kWp")
 
+    # Only the first plant is queried, to stay far inside the per-account rate limits.
     station_codes = [p["plantCode"] for p in plants[:1]]  # just the first plant for this smoke test
 
     # --- Device list -----------------------------------------------------

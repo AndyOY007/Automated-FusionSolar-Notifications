@@ -15,6 +15,17 @@ Getting your chat ID (one-time setup):
 
 You can also send to a group or channel by using the group's chat ID
 (negative number) or a channel's username prefixed with @.
+
+Role in the project: the only module that talks to Telegram. It knows nothing about
+FusionSolar beyond the dict shapes it formats. Callers: scheduler.py (fleet report and its
+other jobs), realtime_status.py (--notify, --test-telegram) and heartbeat.py build a notifier
+with build_notifier_from_env() (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, environment only);
+healthcheck.py constructs TelegramNotifier directly. The bot token is part of every request
+URL, so it must never be logged. format_daily_energy() has no caller in this repo.
+
+Message text is Telegram HTML (parse_mode="HTML"). Plant, device and alarm names are put into
+the text as they are, without HTML escaping. Telegram caps one message at 4096 characters and
+nothing here splits longer text.
 """
 
 from __future__ import annotations
@@ -46,6 +57,9 @@ ALARM_SEVERITY_EMOJI = {
 
 
 class TelegramNotifier:
+    """Sends messages to one Telegram chat through the Bot API. Both methods return a bool
+    and log failures instead of raising, so a Telegram outage cannot crash a scheduled job."""
+
     def __init__(self, bot_token: str, chat_id: str, timeout: int = 15):
         self.bot_token = bot_token
         self.chat_id = str(chat_id)
@@ -54,7 +68,16 @@ class TelegramNotifier:
 
     def send_message(self, text: str, parse_mode: str = "HTML") -> bool:
         """Sends a text message to the configured chat. Returns True on
-        success, False on failure (logs the error but does not raise)."""
+        success, False on failure (logs the error but does not raise).
+
+        Args:
+            text: message body; with the default parse_mode it must be valid Telegram HTML.
+            parse_mode: Telegram parse mode, "HTML" by default.
+
+        A False return covers both an API refusal (`ok` false, e.g. bad HTML or over-length text,
+        logged with Telegram's description) and a requests failure. The requests failure is
+        logged with the exception text, which for connection errors can include the request URL
+        and therefore the bot token. Link previews are disabled."""
         url = f"{self._base}/sendMessage"
         payload = {
             "chat_id": self.chat_id,
@@ -77,7 +100,10 @@ class TelegramNotifier:
 
     def test_connection(self) -> bool:
         """Calls getMe to verify the token is valid, then sends a test
-        message to confirm the chat_id is reachable."""
+        message to confirm the chat_id is reachable.
+
+        Returns:
+            True only if getMe succeeded and the follow-up message was accepted."""
         url = f"{self._base}/getMe"
         try:
             resp = requests.get(url, timeout=self.timeout)
@@ -95,7 +121,10 @@ class TelegramNotifier:
 
 
 def build_notifier_from_env() -> TelegramNotifier:
-    """Reads TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from the environment."""
+    """Reads TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID from the environment.
+
+    Raises:
+        KeyError: either variable is missing; the entry points report it as a .env problem."""
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     chat_id = os.environ["TELEGRAM_CHAT_ID"]
     return TelegramNotifier(bot_token=token, chat_id=chat_id)
@@ -117,6 +146,11 @@ def format_daily_energy(
     snapshots:   {stationCode: {pv_kwh, grid_export_kwh, grid_import_kwh, load_kwh}}
                  as returned by client.get_daily_energy()
     plant_names: {stationCode: plantName} -- from the plant list
+    timestamp:   epoch seconds for the date line; default now. The date is formatted in the
+                 process's local time zone (time.localtime), not an explicit one.
+
+    Returns: HTML text with fleet totals (kWh) followed by one line per plant. A plant with
+    a missing field counts as 0.0.
     """
     ts = timestamp or time.time()
     date_str = time.strftime("%d %b %Y", time.localtime(ts))
@@ -162,6 +196,13 @@ def format_fleet_snapshot(
 
     snapshots: {stationCode: snapshot_dict} from client.get_fleet_snapshot()
     plant_names: {stationCode: plantName} -- from the plant list
+    timestamp: epoch seconds for the header; default now, shown in the process's local
+        time zone.
+
+    Returns: HTML text with one block per plant (health emoji, PV / grid / load in kW, up to
+    three alarms inline), then fleet totals and a list of every active alarm. The fleet "Est.
+    load" sums only the plants that have a load estimate; plants with None are left out of
+    the sum, not counted as 0 kW.
     """
     ts = timestamp or time.time()
     time_str = time.strftime("%d %b %Y  %H:%M", time.localtime(ts))
@@ -184,7 +225,8 @@ def format_fleet_snapshot(
         pv_str = f"{pv:.2f} kW" if pv is not None else "n/a"
         load_str = f"{load:.2f} kW" if load is not None else "n/a"
 
-        # Grid direction label
+        # Grid direction label. Sign convention (client.py): negative = importing, positive =
+        # exporting, so exactly 0 is labelled "exporting".
         if grid is None:
             grid_str = "n/a"
         elif grid < 0:
@@ -195,7 +237,8 @@ def format_fleet_snapshot(
         lines.append(f"{emoji} <b>{name}</b>")
         lines.append(f"  PV: {pv_str}  |  Grid: {grid_str}  |  Load: {load_str}")
 
-        # Active alarms summary inline
+        # Active alarms: `lev` is the alarm severity code (1-4) used for the emoji; at most
+        # three are shown inline, and all of them go into the alarm list at the bottom.
         alarms = snap.get("active_alarms") or []
         if alarms:
             alarm_summary = ", ".join(
@@ -220,7 +263,7 @@ def format_fleet_snapshot(
 
         lines.append("")
 
-    # Fleet totals
+    # Fleet totals, then the alarm list collected in the loop above.
     lines.append("─────────────────────")
     lines.append(f"<b>Fleet total</b>")
     lines.append(f"  PV output : <b>{total_pv:.2f} kW</b>")

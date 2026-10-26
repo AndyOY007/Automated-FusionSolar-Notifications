@@ -25,6 +25,19 @@ Usage:
     python scheduler.py --run-llm-once   # fires LLM daily report once, exits
 """
 
+# Role in the project (a comment, not part of the docstring above, which argparse prints as
+# the --help description). This is the poller: the long-running service (systemd on the Pi)
+# and the only process that calls the Huawei Northbound API on a schedule. Besides the two
+# Telegram reports described above it does two more things the docstring does not list:
+#   - every run_report_job() also records the poll in the SQLite store (storage.py): a
+#     poll_runs row per attempt and a snapshots row per plant, which health_digest.py and
+#     heartbeat.py read later;
+#   - a daily job at 03:15 UTC prunes that store (storage.purge_old, 90 days).
+# All schedule times are UTC, which equals Africa/Accra (no daylight saving). Credentials come
+# from the environment / .env beside this file. Each job catches the errors it expects and logs
+# them, so one failed run does not stop the process; the next trigger tries again.
+# health_config.yaml's poll_schedule mirrors SCHEDULE_CONFIG and must be changed with it.
+
 import argparse
 import json
 import logging
@@ -52,6 +65,8 @@ logging.getLogger("apscheduler").setLevel(logging.WARNING)
 
 # =====================================================================
 # REAL-TIME SNAPSHOT SCHEDULE
+# Fires run_report_job() on each rule's cadence (UTC). The default fires Mon-Fri every
+# 30 minutes from 07:00 to 18:30 and Sat/Sun hourly from 08:00 to 16:00.
 # Fires run_report_job() on each rule's cadence.
 # day_of_week: mon-fri, sat,sun, * etc.
 # hour: "*" = all hours, "6-18" = 6am to 6pm only
@@ -103,6 +118,9 @@ ALARM_LOOKBACK_HOURS = 24
 
 
 def load_dotenv_if_present():
+    """Load KEY=VALUE lines from the .env file beside this script into os.environ (real
+    environment variables win; blanks, # lines and surrounding quotes handled; missing file
+    is fine). Called from main() before any job runs."""
     from pathlib import Path
     env_path = Path(__file__).with_name(".env")
     if not env_path.exists():
@@ -121,14 +139,24 @@ def load_dotenv_if_present():
 
 def run_report_job() -> None:
     """Fetch fleet snapshot, send to Telegram. Any failure is caught and
-    logged -- the scheduler keeps running and retries on the next tick."""
+    logged -- the scheduler keeps running and retries on the next tick.
+
+    The poll itself is recorded in the SQLite store: a poll_runs row is opened first and closed
+    with success or a storage.classify_error() code. The recorded success covers the Huawei
+    read only; a Telegram failure afterwards is logged but not stored. Only the expected
+    exception types are caught (missing env, FusionSolarAPIError, requests errors); anything
+    else propagates to APScheduler and leaves the run row at success=0 with no error code.
+    """
     import requests.exceptions
 
     started_at = datetime.now(timezone.utc)
     logger.info("Running scheduled fleet report...")
 
+    # Open the poll_runs row first, so even a failure below leaves a trace. run_id is None if
+    # storage failed; the storage functions then do nothing and the poll carries on.
     run_id = storage.start_run(started_at)
 
+    # Stage 1: credentials. Missing variables are recorded as the CONFIG error.
     try:
         client  = build_client_from_env()
         notifier = build_notifier_from_env()
@@ -137,6 +165,8 @@ def run_report_job() -> None:
         storage.finish_run(run_id, False, error_code="CONFIG", error_detail=f"missing env {exc}")
         return
 
+    # Stage 2: the Huawei read -- login (cached token if valid), plant list, then one batched
+    # fleet snapshot. Each failure type closes the run row with its error code and returns.
     try:
         client.login()
         all_plants    = client.get_all_plants()
@@ -167,6 +197,8 @@ def run_report_job() -> None:
                            error_detail=storage.classify_error(exc)[1])
         return
 
+    # Stage 3: persist (one snapshots row per plant), mark the run successful, then report.
+    # plants_ok is the number of plants in the result, not the number with live data.
     storage.record_snapshots(run_id, snapshots, plant_names, started_at)
     storage.finish_run(run_id, True, plants_ok=len(snapshots), plants_total=len(station_codes))
 
@@ -189,6 +221,12 @@ def _fallback_template_report(summary: dict) -> str:
     Plain-text template report used when LLM inference fails or times out.
     Always sends *something* at 8pm even if the model crashes or OOMs.
     Uses the same pre-computed summary dict as the LLM prompt.
+
+    Args:
+        summary: the dict from daily_summary.build_daily_summary().
+
+    Returns: the report text (fleet totals, plants needing attention, one line per plant with
+    generation, deviation and flags). It contains the plant names unescaped.
     """
     date   = summary.get("date", "today")
     fleet  = summary.get("fleet_total", {})
@@ -230,6 +268,12 @@ def run_llm_report_job() -> None:
       3. Read the generated report from stdout
       4. Fall back to template if inference fails or times out
       5. Send whichever report to Telegram
+
+    Unlike run_report_job() this job does not touch the SQLite store. The model runs in a
+    separate process (llm_report.py, with the venv's Python) so its memory is freed on exit and
+    a crash cannot take the scheduler down; any failure of that process, a timeout or a
+    missing script falls back to the template. A failure fetching the summary ends the job
+    without sending anything.
     """
     import requests.exceptions
     from daily_summary import build_daily_summary
@@ -311,7 +355,10 @@ def run_llm_report_job() -> None:
         report_text = _fallback_template_report(summary)
 
     # ── Step 3: send to Telegram ──────────────────────────────────────
-    ok = notifier.send_message(report_text, parse_mode="HTML")  # plain text, no HTML
+    # The text is plain, but it is sent with parse_mode="HTML" (the original comment on this
+    # line said "plain text, no HTML"). A "<" or "&" in the model's reply or in a plant name
+    # is therefore read as markup and can make Telegram reject the whole message.
+    ok = notifier.send_message(report_text, parse_mode="HTML")
 
     elapsed = (datetime.now(timezone.utc) - started_at).total_seconds()
     if ok:
@@ -326,6 +373,10 @@ def run_llm_report_job() -> None:
 # ─────────────────────────────────────────────────────────────────────
 
 def build_scheduler() -> BlockingScheduler:
+    """Create the APScheduler instance (UTC) with every job registered, but not started.
+
+    Jobs: one cron job per SCHEDULE_CONFIG rule (run_report_job), storage retention daily at
+    03:15, and the daily LLM report from LLM_SCHEDULE_CONFIG. Job ids are the rule names."""
     scheduler = BlockingScheduler(timezone="UTC")
 
     # Real-time snapshot jobs
@@ -370,6 +421,10 @@ def build_scheduler() -> BlockingScheduler:
 
 
 def main() -> int:
+    """Parse arguments and either run one job and exit (--run-once, --run-llm-once) or start
+    the blocking scheduler, which runs until interrupted.
+
+    Returns: 0. A job error never changes the exit code: jobs catch and log their own."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--run-once",

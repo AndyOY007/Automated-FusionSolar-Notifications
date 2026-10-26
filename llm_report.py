@@ -41,6 +41,13 @@ fall back to the 0.5B model (~400MB):
     curl -L -o ~/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \\
       https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
     Then update MODEL_PATH below.
+
+Role in the project: the optional "narrate" step of the daily report. It does no arithmetic of
+its own: every number in its prompt comes from daily_summary.build_daily_summary(), which the
+scheduler computes first and passes in as JSON on stdin. Exit codes: 0 report printed on
+stdout; 1 empty or invalid JSON on stdin; 2 llama-cpp-python or the model file is missing.
+Logs go to stderr so stdout carries only the report. If this process fails, the scheduler
+sends its own plain-text template report instead. Makes no network or Huawei API calls.
 """
 
 import json
@@ -56,6 +63,8 @@ logging.basicConfig(
 logger = logging.getLogger("llm_report")
 
 # ── Configuration ─────────────────────────────────────────────────────
+# Path to the GGUF model file: $FUSIONSOLAR_LLM_MODEL_PATH, else the Raspberry Pi default
+# (the deployment user's home directory).
 MODEL_PATH = os.environ.get(
     "FUSIONSOLAR_LLM_MODEL_PATH",
     "/home/translight-iot/models/qwen2.5-1.5b-instruct-q4_k_m.gguf",
@@ -66,7 +75,9 @@ N_THREADS   = 4       # Pi 4 has 4 cores
 MAX_TOKENS  = 300     # ~200 words, more than enough for the report
 TEMPERATURE = 0.3     # low = more consistent/deterministic output
 
-# Plants below this deviation get flagged as needing attention in the prompt
+# Plants below this deviation get flagged as needing attention in the prompt. This number is
+# written into the prompt text and the MODEL is asked to apply it, so it is a second threshold
+# next to the Python flags in daily_summary.py (-10 % moderate, -20 % severe), not the same one.
 DEVIATION_FLAG_PCT = -15.0
 
 
@@ -78,6 +89,15 @@ def build_prompt(summary: dict) -> str:
     numbers provided. Small quantized models hallucinate plausible-looking
     figures if given any latitude to calculate -- all math is done in
     daily_summary.py before this function is ever called.
+
+    Args:
+        summary: the dict from daily_summary.build_daily_summary() (date, psh, fleet_total,
+            plants). Missing keys fall back to defaults.
+
+    Returns:
+        The prompt text. Per plant it lists generation and expected kWh, deviation percent,
+        grid import kWh and the Python-set flags. The instructions in it ask for plain text
+        under 200 words ending with a one-line fleet assessment.
     """
     date   = summary.get("date", "today")
     fleet  = summary.get("fleet_total", {})
@@ -132,7 +152,19 @@ Write the daily performance report now:"""
 
 
 def generate_report(summary: dict) -> str:
-    """Loads the model, runs inference, returns the report string."""
+    """Loads the model, runs inference, returns the report string.
+
+    Args:
+        summary: the daily summary dict, turned into a prompt by build_prompt().
+
+    Returns:
+        The model's reply, stripped. Blocking and CPU-bound: loading and generating take
+        roughly a minute on a Raspberry Pi 4, per the module docstring.
+
+    Raises:
+        SystemExit: with code 2 if llama-cpp-python is not installed or the model file does
+            not exist (checked before loading).
+    """
     try:
         from llama_cpp import Llama
     except ImportError:
@@ -162,6 +194,7 @@ def generate_report(summary: dict) -> str:
         verbose=False,
     )
 
+    # The single user message holds the whole prompt; generation stops at the ChatML end tokens.
     prompt = build_prompt(summary)
     logger.info("Running inference (max_tokens=%d, temperature=%.1f)...", MAX_TOKENS, TEMPERATURE)
 
@@ -180,6 +213,10 @@ def generate_report(summary: dict) -> str:
 
 
 def main() -> int:
+    """Read the summary JSON from stdin, print the generated report to stdout.
+
+    Returns: 0 on success, 1 if stdin is empty or not valid JSON. A missing library or model
+    ends the process with code 2 inside generate_report()."""
     raw = sys.stdin.read().strip()
     if not raw:
         logger.error("No JSON received on stdin.")

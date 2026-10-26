@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-generate_report.py -- historical performance report for ONE FusionSolar plant.
+report.py -- historical performance report for ONE FusionSolar plant.
 
 Pulls daily plant KPIs, per-inverter daily yield and active alarms for a date
 range, then writes three files to ./reports/:
@@ -9,10 +9,11 @@ range, then writes three files to ./reports/:
     <plant>_<from>_<to>_summary.json  computed metrics (feed to LLM / docs)
     <plant>_<from>_<to>.md            human-readable report
 
-Usage (run from the repo dir on tsl-server so it shares .env + token cache):
+Usage (run from the repo dir on tsl-server so it shares .env + token cache; the file is
+report.py, the commands below say generate_report.py from before it was renamed):
     python generate_report.py --list-plants
     python generate_report.py --station NE=12345678 --from 2026-09-01 --to 2026-09-28
-    python generate_report.py --plant-name rocksters --from 2026-08-01 --to 2026-08-31
+    python generate_report.py --plant-name <name-fragment> --from 2026-08-01 --to 2026-08-31
 
 API call budget per run (single plant, range within one month):
     /thirdData/stations ........ 1
@@ -38,6 +39,17 @@ Metric definitions (so numbers can be defended):
     Availability proxy = days with yield >= 10% of expected / days in range.
                          Proxy only -- true availability needs 5-min device
                          state history, which the NBI doesn't expose cheaply.
+
+Role in the project: a manual, operator-run reporting tool, separate from the polling and
+Telegram path. It talks to the Huawei API directly (login or cached token, plant list, and
+the history endpoints getKpiStationDay and getDevKpiDay, which client.py has no wrapper for,
+so they go through the client's private _post). It does not read or write fleet.db.
+Credentials come from the environment / .env only. The files it writes under ./reports/
+contain plant names, addresses and device serial numbers (the raw file holds the full API
+responses); that folder is not in .gitignore.
+
+Units: energies kWh, capacity kWp, irradiation kWh/m2, ratios as fractions (0.8 = 80 %).
+Dates are plant-local calendar days (see --tz-offset).
 """
 
 from __future__ import annotations
@@ -66,9 +78,9 @@ logging.basicConfig(
 )
 logger = logging.getLogger("generate_report")
 
-# Keep aligned with daily_summary.py
-PEAK_SUN_HOURS = 4.5
-SYSTEM_EFFICIENCY_FACTOR = 0.80
+# Keep aligned with daily_summary.py (a third copy lives in health_config.yaml)
+PEAK_SUN_HOURS = 4.5               # kWh/kWp per day assumed for the expected yield
+SYSTEM_EFFICIENCY_FACTOR = 0.80    # multiplier for real-world losses
 
 INVERTER_DEV_TYPES = (1, 38)  # String Inverter, Residential Inverter
 CALL_SPACING_S = 3.0          # gap between NBI calls to stay polite on quota
@@ -76,7 +88,11 @@ UNDERPERFORM_THRESHOLD = -0.10  # inverter Yf >10% below plant median -> flag
 LOW_DAY_FRACTION = 0.10       # day counts as "down" below 10% of expected
 
 # dataItemMap keys differ between NBI versions / plant types. First non-null
-# key in each list wins.
+# key in each list wins. Output field -> candidate API keys, for getKpiStationDay rows:
+# pv_kwh = inverter AC energy, export/import/load/self_use = grid and site flows,
+# irradiation_kwh_m2 = plant "radiation_intensity" (used as H_POA in kWh/m2 for the PR),
+# platform_pr/theory_kwh = values the platform computes (read but not used below),
+# charge/discharge = battery throughput.
 STATION_DAY_KEYS: dict[str, list[str]] = {
     "pv_kwh":          ["inverter_power", "PVYield", "inverterYield"],
     "export_kwh":      ["ongrid_power"],
@@ -89,6 +105,7 @@ STATION_DAY_KEYS: dict[str, list[str]] = {
     "charge_kwh":      ["chargeCap"],
     "discharge_kwh":   ["dischargeCap"],
 }
+# Same idea for getDevKpiDay rows: one inverter's daily yield and its installed kWp.
 DEV_DAY_KEYS: dict[str, list[str]] = {
     "yield_kwh":    ["product_power"],
     "capacity_kwp": ["installed_capacity"],
@@ -100,6 +117,9 @@ DEV_DAY_KEYS: dict[str, list[str]] = {
 # ----------------------------------------------------------------------------
 
 def load_dotenv_if_present() -> None:
+    """Load KEY=VALUE lines from the .env file beside this script into os.environ (real
+    environment variables win; blanks, # lines and surrounding quotes handled; missing file
+    is fine)."""
     env_path = Path(__file__).with_name(".env")
     if not env_path.exists():
         return
@@ -112,6 +132,7 @@ def load_dotenv_if_present() -> None:
 
 
 def _f(v: Any) -> Optional[float]:
+    """float(v), or None for None, "", "N/A" or anything non-numeric."""
     try:
         if v is None or v == "" or v == "N/A":
             return None
@@ -121,6 +142,7 @@ def _f(v: Any) -> Optional[float]:
 
 
 def _pick(dim: dict, keys: list[str]) -> Optional[float]:
+    """The first of `keys` present in `dim` with a numeric value (see STATION_DAY_KEYS), else None."""
     for k in keys:
         val = _f(dim.get(k))
         if val is not None:
@@ -129,6 +151,8 @@ def _pick(dim: dict, keys: list[str]) -> Optional[float]:
 
 
 def _month_starts(d_from: date, d_to: date) -> list[date]:
+    """First day of every calendar month touched by d_from..d_to. The history endpoints return
+    one month per call, so this is the list of calls to make."""
     out, cur = [], d_from.replace(day=1)
     while cur <= d_to:
         out.append(cur)
@@ -150,18 +174,24 @@ def _to_local_date(ms: Any, tz: timezone) -> Optional[date]:
 
 
 def _slug(s: str) -> str:
+    """File-name-safe version of a plant name: runs of non-alphanumerics become "_", at most
+    50 characters, "plant" if nothing is left."""
     return re.sub(r"[^A-Za-z0-9]+", "_", s).strip("_")[:50] or "plant"
 
 
 def _pct(x: Optional[float]) -> str:
+    """Fraction as a percent string with one decimal ("n/a" for None)."""
     return "n/a" if x is None else f"{x * 100:.1f}%"
 
 
 def _num(x: Optional[float], nd: int = 1) -> str:
+    """Number with thousands separators and `nd` decimals ("n/a" for None)."""
     return "n/a" if x is None else f"{x:,.{nd}f}"
 
 
 def _sum(values: list[Optional[float]]) -> Optional[float]:
+    """Sum of the non-None values rounded to 3 decimals; None if there are none (so "no data"
+    stays distinct from 0)."""
     vals = [v for v in values if v is not None]
     return round(sum(vals), 3) if vals else None
 
@@ -172,6 +202,15 @@ def _sum(values: list[Optional[float]]) -> Optional[float]:
 # ----------------------------------------------------------------------------
 
 class Puller:
+    """Makes the report's API calls and records them.
+
+    Attributes:
+        raw: {label: {path, payload, response | error}} for every call, written out as the
+            *_raw.json audit trail.
+        errors: {label: "failCode=... message"} for calls that failed; the report is still
+            produced and marks those sections unavailable.
+    """
+
     def __init__(self, client):
         self.client = client
         self.raw: dict[str, Any] = {}
@@ -179,6 +218,10 @@ class Puller:
         self._last_call = 0.0
 
     def _call(self, label: str, path: str, payload: dict) -> Optional[dict]:
+        """POST via the client's _post (so token reuse, the 305 re-login and the 407/429 backoff
+        apply), at least CALL_SPACING_S after the previous call. Returns the response body, or
+        None after recording a FusionSolarAPIError in `errors` (other exceptions, such as
+        network errors, propagate)."""
         gap = time.time() - self._last_call
         if gap < CALL_SPACING_S:
             time.sleep(CALL_SPACING_S - gap)
@@ -197,6 +240,11 @@ class Puller:
 
 
 def pull_station_days(p: Puller, code: str, d_from: date, d_to: date, tz: timezone) -> list[dict]:
+    """Daily plant KPIs for d_from..d_to from getKpiStationDay, one call per calendar month.
+
+    Returns one dict per day that the API returned, sorted by date: "date" (ISO) plus every
+    STATION_DAY_KEYS field (None when absent). Days the API did not return are simply missing
+    from the list; a failed month contributes no rows."""
     days: dict[date, dict] = {}
     for m in _month_starts(d_from, d_to):
         body = p._call(
@@ -216,6 +264,8 @@ def pull_station_days(p: Puller, code: str, d_from: date, d_to: date, tz: timezo
 
 
 def pull_inverters(p: Puller, code: str) -> list[dict]:
+    """The plant's inverters (device types in INVERTER_DEV_TYPES) from getDevList, as
+    {id, name, sn, devTypeId, model}."""
     body = p._call("getDevList", "/thirdData/getDevList", {"stationCodes": code})
     devs = []
     for d in (body or {}).get("data") or []:
@@ -231,7 +281,10 @@ def pull_inverters(p: Puller, code: str) -> list[dict]:
 
 
 def pull_inverter_days(p: Puller, invs: list[dict], d_from: date, d_to: date, tz: timezone) -> dict:
-    """Returns {dev_id: {"days": {iso: kWh}, "capacity_kwp": float|None}}."""
+    """Returns {dev_id: {"days": {iso: kWh}, "capacity_kwp": float|None}}.
+
+    One getDevKpiDay call per device type, per chunk of 100 devices, per calendar month.
+    capacity_kwp is the last non-zero installed_capacity seen for the device."""
     out: dict[Any, dict] = {i["id"]: {"days": {}, "capacity_kwp": None} for i in invs}
     by_type: dict[int, list] = {}
     for i in invs:
@@ -270,6 +323,11 @@ def pull_inverter_days(p: Puller, invs: list[dict], d_from: date, d_to: date, tz
 
 
 def pull_alarms(p: Puller, code: str, d_from: date, d_to: date, tz: timezone) -> list[dict]:
+    """Alarms for the plant between the start of d_from and the end of d_to (capped at now),
+    from getAlarmList, as {name, device, severity, raised, cause, repair}.
+
+    Unlike client.py, this does not filter on the alarm `status` field, so everything the
+    endpoint returns for the window is listed."""
     begin = int(datetime(d_from.year, d_from.month, d_from.day, tzinfo=tz).timestamp() * 1000)
     end_day = d_to + timedelta(days=1)
     end = min(
@@ -301,6 +359,20 @@ def pull_alarms(p: Puller, code: str, d_from: date, d_to: date, tz: timezone) ->
 
 def analyse(plant: dict, days: list[dict], invs: list[dict], inv_days: dict,
             alarms: list[dict], d_from: date, d_to: date) -> dict:
+    """Compute every metric in the module docstring from the pulled data.
+
+    Args:
+        plant: the plant-list row (capacity, name, code, address, grid connection date).
+        days, invs, inv_days, alarms: outputs of the pull_* functions above.
+        d_from, d_to: inclusive report range.
+
+    Returns:
+        The summary dict written to *_summary.json: plant, period, assumptions, totals, kpis,
+        data_quality, worst_days, best_days, inverters, alarms and daily. Values are None when
+        their inputs are missing. Side effect: it adds import_derived, specific_yield,
+        vs_expected and pr_iec to the dicts in `days` in place, and the same dicts become
+        summary["daily"].
+    """
     cap = _f(plant.get("capacity"))
     n_days = (d_to - d_from).days + 1
     exp_day = cap * PEAK_SUN_HOURS * SYSTEM_EFFICIENCY_FACTOR if cap else None
@@ -308,6 +380,8 @@ def analyse(plant: dict, days: list[dict], invs: list[dict], inv_days: dict,
     charge = _sum([d["charge_kwh"] for d in days])
     discharge = _sum([d["discharge_kwh"] for d in days])
 
+    # Stage 1 -- per-day derived fields. With no battery throughput and no import figure from
+    # the API, import is derived as load - pv + export (floored at 0).
     has_battery = bool(charge or discharge)
     for d in days:
         # Per-day import derivation, same rule as the totals below
@@ -323,6 +397,7 @@ def analyse(plant: dict, days: list[dict], invs: list[dict], inv_days: dict,
         else:
             d["pr_iec"] = None
 
+    # Stage 2 -- period totals and day counts.
     pv = _sum([d["pv_kwh"] for d in days])
     export = _sum([d["export_kwh"] for d in days])
     imp = _sum([d["import_kwh"] for d in days])
@@ -352,10 +427,14 @@ def analyse(plant: dict, days: list[dict], invs: list[dict], inv_days: dict,
     # none AND no battery throughput is reported: on hybrid sites the naive
     # load - pv + export balance overstates import by net battery discharge.
 
+    # Self-consumption = share of PV not exported; self-sufficiency = share of load not
+    # imported. Each is None if its inputs are missing (self-sufficiency needs a metered load).
     self_cons = (pv - export) / pv if (pv and export is not None) else None
     self_suff = (load - imp) / load if (load and imp is not None) else None
 
-    # Per-inverter
+    # Stage 3 -- per-inverter specific yield, and the deviation of each from the plant's median
+    # inverter; below UNDERPERFORM_THRESHOLD sets the "flag". Needs at least one inverter with
+    # both yield and capacity.
     inv_rows = []
     for i in invs:
         rec = inv_days.get(i["id"]) or {}
@@ -378,6 +457,9 @@ def analyse(plant: dict, days: list[dict], invs: list[dict], inv_days: dict,
             r["dev_from_median"], r["flag"] = None, False
     inv_sum = _sum([r["yield_kwh"] for r in inv_rows])
 
+    # Stage 4 -- alarm counts by severity, then assemble the summary. "availability_proxy" =
+    # (days with data - days below LOW_DAY_FRACTION of expected) / days in the range, so days
+    # with no data also count against it.
     sev_counts: dict[str, int] = {}
     for a in alarms:
         sev_counts[a["severity"]] = sev_counts.get(a["severity"], 0) + 1
@@ -434,6 +516,14 @@ def analyse(plant: dict, days: list[dict], invs: list[dict], inv_days: dict,
 # ----------------------------------------------------------------------------
 
 def render_md(s: dict, errors: dict) -> str:
+    """Render the analyse() summary as the markdown report.
+
+    Args:
+        s: the summary dict from analyse().
+        errors: Puller.errors; failed sections are named in the Data quality list, and an
+            alarm-call failure replaces the alarm section with a notice.
+
+    Returns: the markdown text (at most 15 alarms are listed)."""
     p, t, k, dq, a = s["plant"], s["totals"], s["kpis"], s["data_quality"], s["assumptions"]
     L: list[str] = []
     L.append(f"# {p['name']} — Performance Report")
@@ -517,6 +607,13 @@ def render_md(s: dict, errors: dict) -> str:
 # ----------------------------------------------------------------------------
 
 def main() -> int:
+    """CLI entry point: pick one plant, pull its history, analyse it, write three files.
+
+    Returns: 0 on success; 1 if the report was written but some sections failed (partial);
+    2 if the plant list failed or the plant selection did not match exactly one plant.
+    build_client_from_env() is not wrapped, so missing FUSIONSOLAR_* variables raise KeyError
+    with a traceback.
+    """
     ap = argparse.ArgumentParser(description="FusionSolar single-plant performance report")
     ap.add_argument("--station", help="plantCode, e.g. NE=12345678")
     ap.add_argument("--plant-name", help="case-insensitive substring match on plantName")
@@ -531,6 +628,7 @@ def main() -> int:
     args = ap.parse_args()
 
     load_dotenv_if_present()
+    # The plant's calendar days are bucketed with a fixed UTC offset (default 0 = Ghana).
     tz = timezone(timedelta(hours=args.tz_offset))
     client = build_client_from_env()
     p = Puller(client)
@@ -546,6 +644,8 @@ def main() -> int:
             print(f"{pl.get('plantCode'):<20} {_num(_f(pl.get('capacity')), 2):>8} kWp  {pl.get('plantName')}")
         return 0
 
+    # Select the plant: exact --station code, or a case-insensitive --plant-name substring.
+    # The name may match several plants; that is an error, not a pick-the-first.
     if args.station:
         matches = [pl for pl in plants if pl.get("plantCode") == args.station]
     elif args.plant_name:
@@ -560,6 +660,8 @@ def main() -> int:
     plant = matches[0]
     code = plant["plantCode"]
 
+    # Date range: --to defaults to yesterday, --from to the first of that month. A range that
+    # includes today is allowed but partial.
     today = datetime.now(tz).date()
     d_to = date.fromisoformat(args.d_to) if args.d_to else today - timedelta(days=1)
     d_from = date.fromisoformat(args.d_from) if args.d_from else d_to.replace(day=1)
@@ -570,6 +672,7 @@ def main() -> int:
 
     logger.info("Report for %s (%s), %s -> %s", plant.get("plantName"), code, d_from, d_to)
 
+    # Pull (API calls; section failures are recorded, not raised), analyse, then write.
     days = pull_station_days(p, code, d_from, d_to, tz)
     invs, inv_days = [], {}
     if not args.skip_inverters:

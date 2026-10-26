@@ -1,4 +1,6 @@
 # Secrets -- never commit these
+# (.nbi_token_cache.json is listed here, but it is already tracked in this repository, and git
+# ignores this rule for tracked files; it holds a short-lived API session token.)
 .env
 .nbi_token_cache.json
 
@@ -16,5 +18,5 @@ venv/
 .DS_Store
 
 .junie
-# Phase 2 local data
+# Phase 2 local data: the poller's SQLite database (fleet.db) and the heartbeat state file
 data/

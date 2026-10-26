@@ -6,6 +6,14 @@ DB read-only. Every public write function swallows its own exceptions: a
 storage failure must never break a poll.
 
 DB path: env FS_DB_PATH, default <project dir>/data/fleet.db.
+
+Written by scheduler.run_report_job() on every poll (start_run, record_snapshots,
+finish_run) and pruned by the scheduler's retention job (purge_old). Read by
+health_digest.py and heartbeat.py through connect_readonly(). This module makes no
+Huawei API calls; it only stores what client.get_fleet_snapshot() returned.
+
+All timestamps are UTC text ("YYYY-MM-DDTHH:MM:SSZ", whole seconds), which sorts and
+compares correctly as a string. UTC equals Africa/Accra, the plants' local time.
 """
 
 from __future__ import annotations
@@ -21,8 +29,20 @@ from typing import Optional
 
 logger = logging.getLogger("storage")
 
-RETENTION_DAYS = 90
+RETENTION_DAYS = 90  # purge_old() default: older snapshots and poll_runs are deleted
 
+# poll_runs: one row per poll attempt, inserted with success=0 by start_run() and updated by
+#   finish_run(), so a poll that crashed before finishing stays success=0 with no error_code.
+#   plants_ok is the number of plants in the snapshot result; plants_total the number requested.
+#   error_code is a classify_error() code or an API failCode as text.
+# snapshots: one row per plant per successful poll (run_id links to poll_runs).
+#   active_power_kw is the plant's PV power in kW (None when no inverter reported);
+#   day_energy_kwh is the plant's energy since local midnight; grid_power_kw is signed:
+#   NEGATIVE importing, POSITIVE exporting. inverter_states is a JSON list of the plant's
+#   PV devices {id, name, state, state_code, online, power_kw}; alarms is a JSON list of the
+#   active alarm dicts exactly as the API returned them.
+# SQLite does not enforce the run_id foreign key unless PRAGMA foreign_keys is on, and this
+# module never turns it on.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS poll_runs (
   id INTEGER PRIMARY KEY,
@@ -52,10 +72,14 @@ CREATE INDEX IF NOT EXISTS idx_runs_ts ON poll_runs(ts_utc);
 
 
 def _iso(dt: Optional[datetime] = None) -> str:
+    """UTC timestamp text for `dt` (default now). `dt` must be timezone-aware UTC: the value
+    is formatted as-is and given a literal "Z", with no conversion."""
     return (dt or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def get_db_path() -> Path:
+    """The database file: $FS_DB_PATH (with ~ expanded) if set, else data/fleet.db next to this
+    file. heartbeat.py derives its state file from this path too."""
     env = os.environ.get("FS_DB_PATH")
     if env:
         return Path(env).expanduser()
@@ -63,7 +87,11 @@ def get_db_path() -> Path:
 
 
 def connect(path: Optional[Path] = None) -> sqlite3.Connection:
-    """Open a read/write connection, creating the DB and schema if needed."""
+    """Open a read/write connection, creating the DB and schema if needed.
+
+    Creates the parent directory, switches the file to WAL mode (so the read-only digest and
+    heartbeat can read while the poller writes) and runs SCHEMA, which is idempotent. The
+    caller closes the connection; session() does that for the write functions."""
     path = Path(path) if path else get_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=10)
@@ -74,7 +102,8 @@ def connect(path: Optional[Path] = None) -> sqlite3.Connection:
 
 @contextlib.contextmanager
 def session():
-    """Connection that commits on success and is always closed."""
+    """Connection that commits on success and is always closed. The `with conn` block commits
+    if the body finishes and rolls back if it raises; the exception then propagates."""
     conn = connect()
     try:
         with conn:
@@ -85,7 +114,13 @@ def session():
 
 def connect_readonly(path: Optional[Path] = None) -> sqlite3.Connection:
     """Read-only connection for the digest and heartbeat. Raises if the DB
-    does not exist (they should not create it)."""
+    does not exist (they should not create it).
+
+    Opened with SQLite's mode=ro, so a write attempt fails. Rows come back as sqlite3.Row
+    (access by column name). Unlike connect(), the schema is not created or checked.
+
+    Raises:
+        sqlite3.OperationalError: the file does not exist or cannot be opened."""
     path = Path(path) if path else get_db_path()
     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
     conn.row_factory = sqlite3.Row
@@ -93,7 +128,13 @@ def connect_readonly(path: Optional[Path] = None) -> sqlite3.Connection:
 
 
 def classify_error(exc: BaseException) -> tuple:
-    """Map a poll exception to (error_code, detail)."""
+    """Map a poll exception to (error_code, detail) for poll_runs.
+
+    Codes: the API failCode as text for FusionSolarAPIError; "TIMEOUT", "DNS" (name lookup
+    failed, matched on the message text), "CONNECTION", "NETWORK" for requests errors;
+    otherwise the exception class name upper-cased. `detail` is cut to 300 characters. The
+    scheduler records the "CONFIG" code itself for missing environment variables.
+    health_digest.py reads these codes back to describe poll failures."""
     import requests.exceptions as rex
 
     from client import FusionSolarAPIError
@@ -115,7 +156,13 @@ def classify_error(exc: BaseException) -> tuple:
 
 def start_run(ts: Optional[datetime] = None) -> Optional[int]:
     """Open a poll_runs row (success=0 until finish_run). Returns its id,
-    or None if storage failed."""
+    or None if storage failed.
+
+    Args:
+        ts: poll start time (UTC, aware); defaults to now. The scheduler passes its own
+            start time so the run and its snapshots share one timestamp.
+
+    A None id is accepted by record_snapshots and finish_run, which then do nothing."""
     try:
         with session() as conn:
             cur = conn.execute(
@@ -129,13 +176,22 @@ def start_run(ts: Optional[datetime] = None) -> Optional[int]:
 
 def record_snapshots(run_id: Optional[int], snapshots: dict, plant_names: dict,
                      ts: Optional[datetime] = None) -> None:
-    """Write one snapshots row per plant from get_fleet_snapshot() output."""
+    """Write one snapshots row per plant from get_fleet_snapshot() output.
+
+    Args:
+        run_id: id from start_run(); None skips the write.
+        snapshots: {stationCode: snapshot dict} as returned by get_fleet_snapshot().
+        plant_names: {stationCode: display name}; a missing code falls back to the code.
+        ts: timestamp for every row (the poll start), not the devices' own data time.
+
+    All rows go in one transaction, so a failure writes none of them."""
     if run_id is None:
         return
     try:
         now = _iso(ts)
         rows = []
         for code, snap in snapshots.items():
+            # Keep only PV (inverter) devices, reduced to the fields health_digest.py needs.
             inverters = [
                 {
                     "id": d.get("devId"),
@@ -167,6 +223,9 @@ def record_snapshots(run_id: Optional[int], snapshots: dict, plant_names: dict,
 def finish_run(run_id: Optional[int], success: bool, plants_ok: Optional[int] = None,
                plants_total: Optional[int] = None, error_code: Optional[str] = None,
                error_detail: Optional[str] = None) -> None:
+    """Close a poll_runs row: set success, how many plants were read (plants_ok of
+    plants_total) and, on failure, the classify_error() code and detail. A None `run_id` does
+    nothing; a storage error is logged and swallowed."""
     if run_id is None:
         return
     try:
@@ -181,7 +240,10 @@ def finish_run(run_id: Optional[int], success: bool, plants_ok: Optional[int] = 
 
 
 def purge_old(days: int = RETENTION_DAYS) -> None:
-    """Delete snapshots and poll_runs older than `days`."""
+    """Delete snapshots and poll_runs older than `days` (default RETENTION_DAYS, 90).
+
+    Scheduled by scheduler.py. Compares the ts_utc text against a UTC cutoff. Failures are
+    logged and swallowed. Snapshots are deleted first, then runs, in one transaction."""
     try:
         cutoff = _iso(datetime.now(timezone.utc) - timedelta(days=days))
         with session() as conn:

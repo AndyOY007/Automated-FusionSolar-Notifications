@@ -1,17 +1,31 @@
 # Thresholds for health_digest.py. All times are UTC (= Africa/Accra, no DST).
+# Read by health_digest.py (and heartbeat.py, which reuses its poller check). The poller in
+# scheduler.py and daily_summary.py / report.py keep their own copies of psh and efficiency
+# (4.5 and 0.80); change them together. Hours are whole UTC hours; energies are kWh,
+# yields kWh per kWp, ratios fractions (0.75 = 75 %).
 psh: 4.5                  # Ghana peak sun hours
-efficiency: 0.80
+efficiency: 0.80          # expected whole-day kWh = kWp x psh x efficiency
 
 daylight: {start_hour: 6, end_hour: 18}      # half-sine production shape
+# Checks that need the sun up (offline inverters, zero output, both soft yield conditions) run
+# only between these hours (inclusive). After end_hour only the end_of_day_* rule below applies.
 eval_window: {start_hour: 8, end_hour: 17}   # inverter / zero-output checks only inside this
 
+# Soft conditions give WATCH only if they also held at an earlier evaluation, persistence_minutes
+# before now (but not earlier than the "after_hour" below, and only if that is at least 30 minutes
+# back). Otherwise they appear only as an "awaiting second evaluation" note.
 fleet_relative_watch: 0.75     # plant yield / fleet median below this -> WATCH (soft)
 fleet_relative_after_hour: 9   # not evaluated before this hour
 perf_ratio_watch: 0.60         # actual / expected-to-now below this -> WATCH (soft)
 perf_ratio_after_hour: 10      # not evaluated before this hour
+# While the whole fleet is below weather_fleet_ratio the perf condition is suppressed and plants
+# get a "fleet-wide low output" note instead. (The perf ratio itself is computed from 09:00 on;
+# that hour is fixed in health_digest.py, not set here.)
 weather_fleet_ratio: 0.50      # fleet median perf ratio below this -> weather_suspected
 persistence_minutes: 120       # soft conditions must also hold this long ago
 
+# Zero-output rule (hard, ACTION): the last zero_consecutive snapshots of a plant are all at or
+# below zero_power_frac_of_kwp x kWp while the fleet is producing, all inside eval_window.
 zero_power_frac_of_kwp: 0.005  # power <= this fraction of kWp counts as "zero"
 zero_consecutive: 2            # consecutive zero snapshots needed for ACTION
 fleet_producing_frac_of_kwp: 0.05  # fleet median above this = "fleet is producing"
@@ -21,6 +35,8 @@ fleet_producing_frac_of_kwp: 0.05  # fleet median above this = "fleet is produci
 end_of_day_zero_yield: 0.05     # kWh/kWp
 end_of_day_fleet_min_yield: 0.5  # kWh/kWp
 
+# (Compared with the newest snapshot of any plant today, so a single plant that stops
+# reporting is caught without relying on the poller check.)
 stale_plant_minutes: 45        # plant snapshot older than latest poll by this -> WATCH
 
 # Poller staleness is measured at the last scheduled poll time, so the digest
@@ -29,8 +45,13 @@ stale_plant_minutes: 45        # plant snapshot older than latest poll by this -
 poll_schedule:
   weekday: {hours: [7, 18], minute_step: 30, stale_minutes: 45}   # mon-fri 07:00-18:30
   weekend: {hours: [8, 16], minute_step: 60, stale_minutes: 75}   # sat,sun 08:00-16:00
+# consecutive_failures: this many of the latest finished polls all failing marks the poller
+# as failed (and the data stale); heartbeat.py alerts on it.
 consecutive_failures: 3
 
-# Inverter state codes (NBI Table 5-1)
+# Inverter state codes (NBI Table 5-1). Fault: 768 "Shutdown: on fault". Offline: shutdown on
+# command / OVGR / communication interrupted / manual startup required / DC switch
+# disconnected, and 45056 (communication interrupted, written by SmartLogger). Standby codes
+# (0-3, 40960) are in neither list.
 fault_state_codes: [768]
 offline_state_codes: [769, 770, 771, 773, 774, 45056]

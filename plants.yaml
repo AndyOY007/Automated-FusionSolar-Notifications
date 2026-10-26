@@ -1,6 +1,10 @@
 # Installed capacity per plant. Matched to snapshots by id (plantCode) first,
 # then by case-insensitive name. The digest never calls the API, so plants
 # missing here are reported with "kWp not configured".
+# Fields: id = the plant's plantCode from the Huawei plant list; name = plant name, used only
+# when the id does not match (case-insensitive); kwp = installed capacity in kWp, the basis for
+# expected yield and specific yield (kWh/kWp) in health_digest.py. Add a line here whenever a
+# plant is added to the Northbound account. Read only by health_digest.py (--plants).
 plants:
   - {id: "NE=49730270",  name: "The Furniture Depot",               kwp: 50}
   - {id: "NE=49729775",  name: "Rocksters Taifa",                   kwp: 100}

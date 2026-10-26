@@ -23,6 +23,15 @@ Rate limit note (from SmartPVMS NBI Reference v25.1.0, section 4.2):
     This script makes ONE of each -- well within all limits.
 """
 
+# Role in the project (a comment, not part of the docstring above, because argparse prints
+# the docstring as the --help description): a manual, operator-run diagnostic, not part of
+# the polling path. It is one of the scripts that logs in to the Huawei Northbound API and
+# takes a live fleet snapshot itself (it does not read fleet.db and writes nothing to it),
+# and it sends a real message to the configured Telegram chat unless --no-telegram is
+# given. Reads FUSIONSOLAR_* and TELEGRAM_* from the environment or the .env file beside
+# this script. Exit code: 1 if any check FAILs, 0 otherwise (warnings do not fail the run).
+# The docstring's "9 plants" is out of date: plants.yaml lists more.
+
 import argparse
 import math
 import os
@@ -31,7 +40,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-# ── colour helpers (no third-party deps) ─────────────────────────────
+# ── colour helpers (ANSI escape codes, no third-party deps) ──────────
 GREEN  = "\033[92m"
 RED    = "\033[91m"
 YELLOW = "\033[93m"
@@ -47,11 +56,13 @@ WIDTH = 52   # label column width
 
 
 def banner(text: str) -> None:
+    """Print a bold section heading with a rule under it."""
     print(f"\n{BOLD}{text}{RESET}")
     print("─" * (WIDTH + 12))
 
 
 def result(label: str, status: str, detail: str = "") -> None:
+    """Print one aligned result line: label, PASS/FAIL/WARN/SKIP marker, optional detail."""
     detail_str = f"  ({detail})" if detail else ""
     print(f"  {label:<{WIDTH}} {status}{detail_str}")
 
@@ -59,6 +70,11 @@ def result(label: str, status: str, detail: str = "") -> None:
 # ─────────────────────────────────────────────────────────────────────
 
 def load_dotenv() -> None:
+    """Load KEY=VALUE lines from the .env file beside this script into os.environ.
+
+    A variable already set in the real environment wins (setdefault). Blank lines and
+    # comments are skipped and surrounding quotes are stripped. A missing file is not an
+    error. Each entry-point script carries its own copy of this small loader."""
     env_path = Path(__file__).with_name(".env")
     if not env_path.exists():
         return
@@ -71,7 +87,7 @@ def load_dotenv() -> None:
 
 
 def check_env() -> dict:
-    """Returns dict of {key: value|None}."""
+    """Returns dict of {key: value|None}: the five variables this script needs, None if unset."""
     required = [
         "FUSIONSOLAR_BASE_URL",
         "FUSIONSOLAR_USERNAME",
@@ -83,7 +99,17 @@ def check_env() -> dict:
 
 
 def rate_limit_summary(n_plants: int, device_types: list) -> str:
-    """Compute the per-run budget consumed and daily/5-min budget available."""
+    """Compute the per-run budget consumed and daily/5-min budget available.
+
+    Args:
+        n_plants: number of plants on the account.
+        device_types: despite the `list` annotation, a {devTypeId: device count} dict
+            (main() builds it that way and the body calls .values()).
+
+    Returns: five report lines joined with newline + 4 spaces, each "<endpoint> : 1 call used /
+    <allowed> allowed per <window>", using the formulas from the NBI Reference flow-control
+    table quoted in the comments below. "1 call used" is the single call this script makes.
+    """
     lines = []
     # Real-time plant data: Roundup(n_plants/100) per 5 min
     rt_plant_budget = math.ceil(n_plants / 100)
@@ -106,6 +132,13 @@ def rate_limit_summary(n_plants: int, device_types: list) -> str:
 # ─────────────────────────────────────────────────────────────────────
 
 def main() -> int:
+    """Run the eight numbered checks in order and print a summary.
+
+    Returns: process exit code (1 if any FAIL, otherwise 0). Stops early, returning 1, when
+    variables are missing, login fails, or no plants come back, since later checks need them.
+    Network errors (requests exceptions) are not caught around login, plant list or snapshot,
+    so they surface as a traceback; only FusionSolarAPIError is handled there.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-telegram", action="store_true", help="Skip Telegram tests.")
     parser.add_argument("--verbose", action="store_true", help="Print raw API response snippets.")
@@ -115,6 +148,7 @@ def main() -> int:
 
     passed = failed = warned = skipped = 0
 
+    # Counting wrappers around result(): each prints one line and bumps its counter.
     def ok(label, detail=""):
         nonlocal passed
         result(label, PASS, detail)
@@ -141,6 +175,8 @@ def main() -> int:
     env_ok = True
     for key, value in env.items():
         if value:
+            # NOTE: this prints the first 6 characters of every value, secrets included
+            # (FUSIONSOLAR_SYSTEM_CODE, TELEGRAM_BOT_TOKEN).
             ok(key, f"{value[:6]}…" if len(value) > 6 else "set")
         else:
             fail(key, "MISSING — check your .env file")
@@ -160,6 +196,7 @@ def main() -> int:
         system_code=env["FUSIONSOLAR_SYSTEM_CODE"],
     )
 
+    # A token younger than 5 s was just issued by this run; older means the cache file was reused.
     try:
         client.login()
         token_age = time.time() - client.token_obtained_at
@@ -174,6 +211,7 @@ def main() -> int:
 
     # ── 3. Plant list ─────────────────────────────────────────────────
     banner("3 · FusionSolar — plant list")
+    # Stage 3: plant list. `capacity` is the plant's rated kWp as the API reports it.
     try:
         plants = client.get_all_plants()
         n_plants = len(plants)
@@ -200,6 +238,9 @@ def main() -> int:
     device_type_counts: dict = {}
     snapshots = {}
 
+    # Stage 4: one fleet-wide snapshot (the same batched call the scheduler makes), then one
+    # block of checks per plant. Missing readings (None) are WARN, not FAIL: at night or with
+    # no meter that is expected.
     try:
         snapshots = client.get_fleet_snapshot(station_codes)
         ok("get_fleet_snapshot() completed", f"{len(snapshots)} plant(s) returned")
@@ -218,6 +259,7 @@ def main() -> int:
             # Grid power
             grid = snap.get("grid_power_kw")
             if grid is not None:
+                # Sign convention (client.py): negative = importing, positive = exporting.
                 flow = "importing" if grid < 0 else "exporting"
                 ok(f"  {name} — Grid power", f"{grid:.2f} kW ({flow})")
             else:
@@ -230,7 +272,8 @@ def main() -> int:
             else:
                 warn(f"  {name} — Load (estimated)", "n/a — needs both PV and grid data")
 
-            # Plant health
+            # Plant health: only "Healthy" passes. The two WARN branches below are identical
+            # (kept as written), so Faulty/Disconnected and Unknown are reported the same way.
             if health == "Healthy":
                 ok(f"  {name} — Plant health", health)
             elif health in ("Faulty", "Disconnected"):
@@ -238,7 +281,9 @@ def main() -> int:
             else:
                 warn(f"  {name} — Plant health", health)
 
-            # Device online status
+            # Device online status: online is True/False/None (None = not reported), so a
+            # device with None counts as neither online nor offline. "n/a" status marks
+            # device types the client does not monitor (e.g. dataloggers).
             devices = snap.get("devices") or []
             online  = [d for d in devices if d.get("online") is True]
             offline = [d for d in devices if d.get("online") is False]
@@ -265,7 +310,7 @@ def main() -> int:
             else:
                 ok(f"  {name} — Active alarms", "none")
 
-            # collect device type counts for rate limit calc
+            # collect device type counts for rate limit calc ({devTypeId: count} across the fleet)
             for dev in devices:
                 if dev.get("status") != "n/a" and dev.get("devTypeId"):
                     tid = dev["devTypeId"]
@@ -283,6 +328,9 @@ def main() -> int:
 
     # ── 5. Token cache ────────────────────────────────────────────────
     banner("5 · Token cache")
+    # The cache holds a live session token, so it should be owner-only. client.py writes it
+    # with the default file mode and never chmods it, so a WARN here is expected unless the
+    # umask or an explicit chmod already restricts it.
     cache_path = client.token_cache_path
     if cache_path.exists() and cache_path.stat().st_size > 0:
         ok("Token cache file exists", str(cache_path))
@@ -297,6 +345,7 @@ def main() -> int:
 
     # ── 6. Scheduler config ───────────────────────────────────────────
     banner("6 · Scheduler configuration")
+    # Imports scheduler.py only to read its SCHEDULE_CONFIG; nothing is started.
     try:
         import scheduler as sched_module
         rules = sched_module.SCHEDULE_CONFIG
@@ -312,11 +361,13 @@ def main() -> int:
 
     # ── 7. Rate limit budget ──────────────────────────────────────────
     banner("7 · API rate limit budget (your 9-plant fleet)")
+    # Budget maths for the fleet size actually found (the banner text still says 9 plants).
     if n_plants and device_type_counts:
         summary = rate_limit_summary(n_plants, device_type_counts)
         print(f"    {summary}")
         # Check if 30-min schedule fits within real-time plant data limit
-        # 1 call per 5 min = 12 per hour; 30-min schedule = 2 per hour per plant budget
+        # 1 call per 5 min = 12 per hour; 30-min schedule = 2 per hour per plant budget.
+        # runs_per_hour is hard-coded to the weekday rule and is not read from SCHEDULE_CONFIG.
         rt_budget_per_hour = math.ceil(n_plants / 100) * 12  # calls allowed per hour
         runs_per_hour = 2  # 30-min weekday schedule
         if runs_per_hour <= rt_budget_per_hour:
@@ -340,7 +391,8 @@ def main() -> int:
             chat_id=env["TELEGRAM_CHAT_ID"],
         )
 
-        # connection test
+        # connection test: calls getMe directly (not TelegramNotifier.test_connection) with the
+        # token in the URL. A failure prints str(e), which for network errors may include that URL.
         import requests as _req
         try:
             resp = _req.get(
@@ -356,7 +408,8 @@ def main() -> int:
         except Exception as e:
             fail("Telegram bot reachable", str(e))
 
-        # send a real (but clearly labelled) health-check message
+        # send a real (but clearly labelled) health-check message: the fleet report with a
+        # "Health Check" heading; skipped if stage 4 produced no snapshots.
         if snapshots:
             try:
                 ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -375,6 +428,7 @@ def main() -> int:
             skip("Telegram message send", "no snapshot data to send")
 
     # ── Summary ───────────────────────────────────────────────────────
+    # Only FAIL changes the exit code; WARN and SKIP still return 0.
     total = passed + failed + warned + skipped
     banner("Summary")
     print(f"  {GREEN}{passed} passed{RESET}  |  "
