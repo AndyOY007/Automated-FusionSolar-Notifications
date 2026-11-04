@@ -1,0 +1,12 @@
+# Starts fusionsolar-rollup.service (same name, so no Unit= line is needed).
+[Unit]
+Description=Daily per-plant rollup, just after midnight UTC
+
+[Timer]
+# 00:30 UTC: polling ended at 18:30, and rollup.py's default is the day that just finished.
+OnCalendar=*-*-* 00:30:00
+# Persistent=true: if the Pi was off at 00:30, run once on boot (the rollup is idempotent).
+Persistent=true
+
+[Install]
+WantedBy=timers.target

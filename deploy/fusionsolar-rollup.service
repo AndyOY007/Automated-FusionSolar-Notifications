@@ -1,0 +1,12 @@
+# One-shot job started by fusionsolar-rollup.timer. Writes yesterday's per-plant totals into
+# the daily_plant_stats table of fleet.db (rollup.py). No Huawei API call. Runs as the poller's
+# user because it writes to the database.
+[Unit]
+Description=Roll up yesterday's per-plant stats into fleet.db
+
+[Service]
+Type=oneshot
+User=translight-iot
+WorkingDirectory=/home/translight-iot/Automated-FusionSolar-Notifications
+# Default date is yesterday (UTC), so the timer must fire after midnight UTC.
+ExecStart=/home/translight-iot/Automated-FusionSolar-Notifications/.venv/bin/python rollup.py
