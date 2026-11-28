@@ -68,6 +68,14 @@ If the chart is empty or short, the rollup table has few days. Fill it from the 
 .venv/bin/python rollup.py --backfill
 ```
 
+The **static** page (8081) only updates when it is rebuilt, so rebuild it after a backfill or
+the page stays empty until 00:45 UTC. Then hard-refresh the browser (Cmd/Ctrl+Shift+R). The
+live page (8080) reads the database on every request and needs no rebuild.
+
+```
+.venv/bin/python dashboard_build.py --out /srv/fusionsolar/dashboard
+```
+
 ## Bookmarkable views
 
 `?plant=<plantCode>&days=30` (`days=0` is all history) or `?from=2026-10-01&to=2026-10-31`.
