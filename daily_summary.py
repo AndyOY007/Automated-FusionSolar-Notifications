@@ -14,6 +14,8 @@ Fields returned per plant:
     expected_kwh        : Expected yield (capacity × PSH × efficiency)
     deviation_pct       : (generation - expected) / expected × 100
     performance_ratio   : generation / expected  (0.0 - 1.0)
+    peak_pv             : {kw, time_utc} highest polled PV power today (NBI 5-min device history)
+    peak_load           : {kw, time_utc} highest polled site load today (pv - grid - battery)
     flags               : Anomaly flags -- set in Python, narrated by LLM
 
 Flags (set deterministically, never by the LLM):
@@ -42,7 +44,7 @@ as reported by the plant list, percentages are percent. All figures are plant-le
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 logger = logging.getLogger("daily_summary")
@@ -81,6 +83,189 @@ def _deviation_pct(generation: float, expected: Optional[float]) -> Optional[flo
     if expected is None or expected <= 0:
         return None
     return round((generation - expected) / expected * 100, 1)
+
+
+def _peak_entry(kw: Optional[float], ts: Optional[str]) -> dict:
+    """{kw, time_utc} for one peak; both None when there is no reading."""
+    return {"kw": round(kw, 2) if kw is not None else None, "time_utc": ts}
+
+
+def compute_polled_peaks(day: str, db_path=None) -> dict:
+    """FALLBACK: peak PV power and peak load for one UTC day, from the polled snapshots table.
+    Used only when compute_day_peaks() cannot get the device history.
+
+    The NBI real-time call only returns energy accumulators, so instantaneous peaks come from
+    the readings the heartbeat poller stores. Load is derived per reading as
+    pv_power_kw - grid_power_kw (grid is signed: negative importing), the same formula as the
+    client's load_estimate_kw minus the battery term, which is not stored. The peak is therefore
+    the highest *polled* value: a spike between two polls is not seen.
+
+    Args:
+        day: "YYYY-MM-DD" (UTC), the summary's date.
+        db_path: optional database path; default is storage.get_db_path().
+
+    Returns:
+        {"plants": {plant_id: {"peak_pv": {kw, time_utc}, "peak_load": {kw, time_utc}}},
+         "fleet": {"peak_pv": ..., "peak_load": ...}}. Fleet peaks sum the plants that reported
+        in the same poll, so they are the fleet's simultaneous peak, not a sum of plant peaks.
+        Empty dicts when the database is missing or unreadable -- never raises, so the daily
+        report is sent without peaks rather than not at all.
+    """
+    empty = {"plants": {}, "fleet": {}}
+    next_day = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    try:
+        import storage
+        conn = storage.connect_readonly(db_path)
+    except Exception:
+        logger.warning("Peak power unavailable: snapshot database could not be opened.")
+        return empty
+
+    try:
+        rows = conn.execute(
+            "SELECT s.ts_utc, s.plant_id, s.active_power_kw, s.grid_power_kw FROM snapshots s "
+            "JOIN poll_runs p ON p.id = s.run_id "
+            "WHERE p.success = 1 AND s.ts_utc >= ? AND s.ts_utc < ?",
+            (f"{day}T00:00:00Z", f"{next_day}T00:00:00Z"),
+        ).fetchall()
+    except Exception:
+        logger.warning("Peak power unavailable: snapshot query failed.", exc_info=True)
+        return empty
+    finally:
+        conn.close()
+
+    plant_peaks: dict = {}
+    fleet_by_ts: dict = {}   # ts -> [pv_sum, load_sum, any_pv, any_load]
+    for ts, pid, pv, grid in rows:
+        pv = _safe_float(pv)
+        grid = _safe_float(grid)
+        load = pv - grid if (pv is not None and grid is not None) else None
+        pk = plant_peaks.setdefault(pid, {"pv": (None, None), "load": (None, None)})
+        if pv is not None and (pk["pv"][0] is None or pv > pk["pv"][0]):
+            pk["pv"] = (pv, ts)
+        if load is not None and (pk["load"][0] is None or load > pk["load"][0]):
+            pk["load"] = (load, ts)
+        agg = fleet_by_ts.setdefault(ts, [0.0, 0.0, False, False])
+        if pv is not None:
+            agg[0] += pv
+            agg[2] = True
+        if load is not None:
+            agg[1] += load
+            agg[3] = True
+
+    fleet_pv = (None, None)
+    fleet_load = (None, None)
+    for ts, (pv_sum, load_sum, any_pv, any_load) in fleet_by_ts.items():
+        if any_pv and (fleet_pv[0] is None or pv_sum > fleet_pv[0]):
+            fleet_pv = (pv_sum, ts)
+        if any_load and (fleet_load[0] is None or load_sum > fleet_load[0]):
+            fleet_load = (load_sum, ts)
+
+    return {
+        "plants": {
+            pid: {"peak_pv": _peak_entry(*pk["pv"]), "peak_load": _peak_entry(*pk["load"])}
+            for pid, pk in plant_peaks.items()
+        },
+        "fleet": {"peak_pv": _peak_entry(*fleet_pv), "peak_load": _peak_entry(*fleet_load)},
+    }
+
+
+def compute_day_peaks(client, plants: list, day: str) -> dict:
+    """Actual peak PV power and peak load for the UTC day so far, from the NBI's stored
+    5-minute device history (getDevHistoryKpi), not from our own polls.
+
+    Every PV inverter, grid meter and battery of every plant is fetched for [00:00 UTC, now].
+    Samples are bucketed to 5 minutes and summed per plant: PV = sum of inverter active_power,
+    load = PV - grid - battery (grid signed: negative importing; battery positive charging),
+    as in the client's load_estimate_kw. Load needs both PV and grid in the bucket. The fleet
+    peak sums the plants in the same bucket (the fleet's simultaneous peak).
+
+    Returns the same shape as compute_polled_peaks() plus "source": "history". On any API or
+    network failure it logs and falls back to compute_polled_peaks(), with "source": "polled",
+    so the report still goes out.
+    """
+    import requests.exceptions
+    from client import (DEVICE_TYPE_REGISTRY, MAX_DEVICES_PER_HISTORY_CALL, FusionSolarAPIError,
+                        _chunked)
+
+    start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    start_ms = int(start.timestamp() * 1000)
+    end_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    BUCKET_MS = 300_000
+
+    try:
+        codes = [p["plantCode"] for p in plants]
+        devices = []
+        for chunk in _chunked(codes, 100):
+            devices.extend(client.get_device_list(chunk).get("data") or [])
+
+        by_type: dict = {}
+        for dev in devices:
+            if dev.get("devTypeId") in DEVICE_TYPE_REGISTRY:
+                by_type.setdefault(dev["devTypeId"], []).append(dev)
+
+        # plant -> bucket -> {"pv": x, "grid": x, "batt": x}; a key is absent until seen.
+        buckets: dict = {}
+        for type_id, devs in by_type.items():
+            info = DEVICE_TYPE_REGISTRY[type_id]
+            cat = {"pv": "pv", "grid": "grid", "battery": "batt"}[info["category"]]
+            station_of = {d["id"]: d.get("stationCode") for d in devs}
+            for chunk in _chunked(list(station_of), MAX_DEVICES_PER_HISTORY_CALL):
+                resp = client.get_device_history(chunk, type_id, start_ms, end_ms)
+                for row in resp.get("data") or []:
+                    raw = (row.get("dataItemMap") or {}).get(info["power_key"])
+                    kw = _safe_float(raw)
+                    plant = station_of.get(row.get("devId"))
+                    if kw is None or plant is None or row.get("collectTime") is None:
+                        continue
+                    if info["power_unit"] == "W":
+                        kw /= 1000.0
+                    b = buckets.setdefault(plant, {}).setdefault(
+                        int(row["collectTime"]) // BUCKET_MS, {})
+                    b[cat] = b.get(cat, 0.0) + kw
+    except (FusionSolarAPIError, requests.exceptions.RequestException) as exc:
+        logger.warning("Device history unavailable (%s); falling back to polled peaks.", exc)
+        out = compute_polled_peaks(day)
+        out["source"] = "polled"
+        return out
+
+    def stamp(bucket: int) -> str:
+        return datetime.fromtimestamp(bucket * BUCKET_MS / 1000, timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+
+    plant_out: dict = {}
+    fleet: dict = {}   # bucket -> [pv_sum, load_sum, any_pv, any_load]
+    for plant, per_bucket in buckets.items():
+        best_pv = (None, None)
+        best_load = (None, None)
+        for bucket, v in per_bucket.items():
+            pv = v.get("pv")
+            load = (pv - v["grid"] - v.get("batt", 0.0)) if (pv is not None and "grid" in v) else None
+            if pv is not None and (best_pv[0] is None or pv > best_pv[0]):
+                best_pv = (pv, stamp(bucket))
+            if load is not None and (best_load[0] is None or load > best_load[0]):
+                best_load = (load, stamp(bucket))
+            agg = fleet.setdefault(bucket, [0.0, 0.0, False, False])
+            if pv is not None:
+                agg[0] += pv
+                agg[2] = True
+            if load is not None:
+                agg[1] += load
+                agg[3] = True
+        plant_out[plant] = {"peak_pv": _peak_entry(*best_pv), "peak_load": _peak_entry(*best_load)}
+
+    fleet_pv = (None, None)
+    fleet_load = (None, None)
+    for bucket, (pv_sum, load_sum, any_pv, any_load) in fleet.items():
+        if any_pv and (fleet_pv[0] is None or pv_sum > fleet_pv[0]):
+            fleet_pv = (pv_sum, stamp(bucket))
+        if any_load and (fleet_load[0] is None or load_sum > fleet_load[0]):
+            fleet_load = (load_sum, stamp(bucket))
+
+    return {
+        "plants": plant_out,
+        "fleet": {"peak_pv": _peak_entry(*fleet_pv), "peak_load": _peak_entry(*fleet_load)},
+        "source": "history",
+    }
 
 
 def build_plant_summary(plant: dict, rt_data: dict) -> dict:
@@ -231,14 +416,27 @@ def build_daily_summary(client) -> dict:
     )
     plants_with_flags = [p["name"] for p in plant_summaries if p["flags"]]
 
+    # Stage 4: actual peak PV power and peak load from the NBI's 5-minute device history
+    # (falls back to our own polls if the history call fails).
+    date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    peaks = compute_day_peaks(client, plants, date)
+    none_peak = _peak_entry(None, None)
+    for p in plant_summaries:
+        pp = peaks["plants"].get(p["code"], {})
+        p["peak_pv"]   = pp.get("peak_pv", none_peak)
+        p["peak_load"] = pp.get("peak_load", none_peak)
+
     return {
-        "date":  datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "date":  date,
         "psh":   PEAK_SUN_HOURS,
         "plants": plant_summaries,
         "fleet_total": {
             "generation_kwh":           round(total_generation, 2),
             "consumption_kwh":          round(total_consumption, 2),
             "expected_kwh":             round(total_expected, 2),
+            "peak_source":              peaks.get("source"),
+            "peak_pv":                  peaks["fleet"].get("peak_pv", none_peak),
+            "peak_load":                peaks["fleet"].get("peak_load", none_peak),
             "plants_needing_attention": plants_with_flags,
         },
     }

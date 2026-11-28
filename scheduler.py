@@ -216,6 +216,21 @@ def run_report_job() -> None:
 # Job 2: daily LLM analysis (new)
 # ─────────────────────────────────────────────────────────────────────
 
+def _peaks_line(entry: dict) -> str:
+    """"Peak solar 52.3 kW at 11:35 UTC | Peak load 18.1 kW at 13:05 UTC" for a fleet_total or
+    plant dict; a peak with no reading shows "n/a". Empty string if the dict has no peak keys."""
+    if "peak_pv" not in entry and "peak_load" not in entry:
+        return ""
+
+    def fmt(label, pk):
+        pk = pk or {}
+        if pk.get("kw") is None:
+            return f"{label} n/a"
+        return f"{label} {pk['kw']:.1f} kW at {(pk.get('time_utc') or '')[11:16]} UTC"
+
+    return f"{fmt('Peak solar', entry.get('peak_pv'))} | {fmt('Peak load', entry.get('peak_load'))}"
+
+
 def _fallback_template_report(summary: dict) -> str:
     """
     Plain-text template report used when LLM inference fails or times out.
@@ -236,6 +251,7 @@ def _fallback_template_report(summary: dict) -> str:
         f"📊 Daily Energy Report — {date}",
         f"Fleet total: {fleet.get('generation_kwh', 0):.1f} kWh generated "
         f"/ {fleet.get('expected_kwh', 0):.1f} kWh expected",
+        _peaks_line(fleet) + (" (polled, approximate)" if fleet.get("peak_source") == "polled" else ""),
         "",
     ]
 
@@ -254,6 +270,9 @@ def _fallback_template_report(summary: dict) -> str:
         dev_str = f" ({dev:+.1f}%)" if dev is not None else ""
         flag_str = f" ⚠️ {', '.join(flags)}" if flags else " ✔"
         lines.append(f"  {p['name']}: {gen_str}{dev_str}{flag_str}")
+        peaks = _peaks_line(p)
+        if peaks:
+            lines.append(f"      {peaks}")
 
     lines.append("")
     lines.append("(Report generated from template — LLM inference unavailable)")

@@ -60,6 +60,7 @@ logger = logging.getLogger("fusionsolar_nbi")
 
 TOKEN_VALIDITY_SECONDS = 30 * 60  # 30 minutes, per spec
 MAX_PLANTS_PER_CALL = 100
+MAX_DEVICES_PER_HISTORY_CALL = 10  # devices per getDevHistoryKpi call
 MAX_DEVICES_PER_CALL = 100  # same-type devices per getDevRealKpi / getAlarmList call
 
 # Device type IDs we know how to interpret for the real-time snapshot, per
@@ -525,6 +526,33 @@ class FusionSolarNBIClient:
         else:
             raise ValueError("Must supply dev_ids or sns.")
         return self._post("/thirdData/getDevRealKpi", payload)
+
+    def get_device_history(
+        self, dev_ids: list, dev_type_id: int, start_ms: int, end_ms: int
+    ) -> dict:
+        """POST /thirdData/getDevHistoryKpi -- the stored 5-minute KPI series of devices of a
+        SINGLE device type between two instants.
+
+        Args:
+            dev_ids: device ids from getDevList; at most 10 per call (the API's limit).
+            dev_type_id: the shared devTypeId of all devices in this call.
+            start_ms, end_ms: window as epoch milliseconds; keep it to one day.
+
+        Returns: the response body; `data` is a list of {devId, collectTime (epoch ms),
+        dataItemMap}, one entry per device per 5-minute sample.
+
+        Raises:
+            ValueError: more than 10 ids or none.
+        """
+        if not dev_ids or len(dev_ids) > MAX_DEVICES_PER_HISTORY_CALL:
+            raise ValueError(f"Supply 1-{MAX_DEVICES_PER_HISTORY_CALL} devices per history call.")
+        payload = {
+            "devIds": ",".join(str(d) for d in dev_ids),
+            "devTypeId": dev_type_id,
+            "startTime": int(start_ms),
+            "endTime": int(end_ms),
+        }
+        return self._post("/thirdData/getDevHistoryKpi", payload)
 
     def get_active_alarms(
         self,

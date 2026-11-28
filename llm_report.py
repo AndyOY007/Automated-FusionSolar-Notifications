@@ -104,6 +104,11 @@ def build_prompt(summary: dict) -> str:
     plants = summary.get("plants", [])
     psh    = summary.get("psh", 4.5)
 
+    def _pk(pk):
+        pk = pk or {}
+        return (f"{pk['kw']:.1f} kW at {(pk.get('time_utc') or '')[11:16]} UTC"
+                if pk.get("kw") is not None else "n/a")
+
     # Compact per-plant lines -- keeps the prompt short to save tokens and RAM
     plant_lines = []
     for p in plants:
@@ -118,11 +123,13 @@ def build_prompt(summary: dict) -> str:
         dev_str  = f"{dev:+.1f}%" if dev is not None else "n/a"
         imp_str  = f"{imp:.1f} kWh import" if imp is not None else ""
         flag_str = f" [FLAGS: {', '.join(flags)}]" if flags else ""
+        peak_str = f" | peak solar {_pk(p.get('peak_pv'))}, peak load {_pk(p.get('peak_load'))}"
 
         plant_lines.append(
             f"  - {p['name']}: {gen_str} generated / {exp_str} expected"
             f" ({dev_str})"
             + (f" | {imp_str}" if imp_str else "")
+            + peak_str
             + flag_str
         )
 
@@ -138,11 +145,14 @@ RULES:
 - Use ONLY the numbers provided below. Do not calculate or estimate any figures yourself.
 - Flag any plant with a FLAG tag or deviation worse than {DEVIATION_FLAG_PCT:.0f}% as needing attention.
 - Keep it under 200 words. Plain text with short line breaks. No markdown tables or bullet symbols.
+- Always state the fleet peak solar power and peak load exactly as given, with their times.
 - End with a one-line overall fleet assessment.
 
 DATE: {date}
 LOCATION: Ghana (PSH: {psh}h/day)
 FLEET TOTAL: {fleet_gen:.1f} kWh generated / {fleet_exp:.1f} kWh expected
+PEAK SOLAR POWER TODAY: {_pk(fleet.get("peak_pv"))}
+PEAK LOAD TODAY: {_pk(fleet.get("peak_load"))}
 PLANTS NEEDING ATTENTION: {attn_str}
 
 PER-PLANT BREAKDOWN:
