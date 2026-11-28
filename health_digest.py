@@ -45,6 +45,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+import benchmark
+
 import yaml
 
 import storage
@@ -183,14 +185,14 @@ def poller_state(runs: list, now: datetime, cfg: dict) -> dict:
 # energy model
 # ─────────────────────────────────────────────────────────────────────
 
-def expected_total_kwh(kwp: float, cfg: dict) -> float:
-    """Expected whole-day energy in kWh: kWp x peak sun hours x system efficiency (the same
-    0.80 / 4.5 basis as daily_summary.py, read from health_config.yaml here)."""
-    return kwp * cfg["psh"] * cfg["efficiency"]
+def expected_total_kwh(kwp: float, t: datetime) -> float:
+    """Expected whole-day energy in kWh: kWp x the month's kWh/kWp benchmark (benchmark.py,
+    shared with daily_summary.py and report.py), for the month of `t`."""
+    return kwp * benchmark.yield_per_kwp(t.month)
 
 
 def expected_kwh_to(kwp: float, t: datetime, cfg: dict) -> float:
-    """Half-sine daylight shape; full-day integral = kWp * PSH * efficiency.
+    """Half-sine daylight shape; full-day integral = kWp * the month's benchmark yield.
 
     Returns the energy (kWh) a healthy plant of `kwp` should have produced from the start of
     daylight until time `t`: 0 before daylight.start_hour, the full-day total from
@@ -201,9 +203,9 @@ def expected_kwh_to(kwp: float, t: datetime, cfg: dict) -> float:
     if hour <= h0:
         return 0.0
     if hour >= h1:
-        return expected_total_kwh(kwp, cfg)
+        return expected_total_kwh(kwp, t)
     frac = (1 - math.cos(math.pi * (hour - h0) / (h1 - h0))) / 2
-    return expected_total_kwh(kwp, cfg) * frac
+    return expected_total_kwh(kwp, t) * frac
 
 
 def integrate_kwh(rows: list) -> Optional[float]:

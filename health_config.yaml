@@ -1,10 +1,8 @@
 # Thresholds for health_digest.py. All times are UTC (= Africa/Accra, no DST).
-# Read by health_digest.py (and heartbeat.py, which reuses its poller check). The poller in
-# scheduler.py and daily_summary.py / report.py keep their own copies of psh and efficiency
-# (4.5 and 0.80); change them together. Hours are whole UTC hours; energies are kWh,
+# Read by health_digest.py (and heartbeat.py, which reuses its poller check). The expected
+# whole-day yield is no longer set here: it is a per-month kWh/kWp table in benchmark.py, shared
+# with daily_summary.py and report.py. Hours are whole UTC hours; energies are kWh,
 # yields kWh per kWp, ratios fractions (0.75 = 75 %).
-psh: 4.5                  # Ghana peak sun hours
-efficiency: 0.80          # expected whole-day kWh = kWp x psh x efficiency
 
 daylight: {start_hour: 6, end_hour: 18}      # half-sine production shape
 # Checks that need the sun up (offline inverters, zero output, both soft yield conditions) run

@@ -26,16 +26,14 @@ Flags (set deterministically, never by the LLM):
     no_consumption_data       : day_use_energy not returned by API
     plant_offline             : real_health_state != 3 (Healthy)
 
-PSH and efficiency:
-    Ghana default PSH = 4.5 h/day.
-    System efficiency 0.80 accounts for cable/inverter losses, soiling,
-    temperature derating. Adjust per site if you have measured data.
+Expected yield:
+    capacity x benchmark.yield_per_kwp(month) -- a per-month kWh/kWp/day table (benchmark.py)
+    set from measured Sep-Nov 2026 fleet data; it replaces the old flat 4.5 PSH x 0.80.
 
 Role in the project: pure calculation, no I/O of its own beyond the `client` it is handed.
 scheduler.run_llm_report_job() builds the client, calls build_daily_summary() once a day and
-pipes the result to llm_report.py (or to its plain-text fallback). The same PSH and efficiency
-numbers also appear in health_config.yaml (psh, efficiency) for health_digest.py; the two
-copies are independent and must be kept in step by hand.
+pipes the result to llm_report.py (or to its plain-text fallback). The expected-yield table is
+shared with report.py and health_digest.py through benchmark.py.
 
 Units: energies are kWh since local midnight (the API's day_* accumulators), capacity is kWp
 as reported by the plant list, percentages are percent. All figures are plant-level totals.
@@ -47,11 +45,12 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import benchmark
+
 logger = logging.getLogger("daily_summary")
 
 # ── Site / location defaults ──────────────────────────────────────────
-PEAK_SUN_HOURS: float = 4.5            # kWh/kWp per day assumed for expected yield (Ghana)
-SYSTEM_EFFICIENCY_FACTOR: float = 0.80 # multiplier for real-world losses on top of nameplate
+# The expected kWh/kWp per day now varies by month and lives in benchmark.py.
 
 # Anomaly thresholds
 SEVERE_UNDERPERFORMANCE_PCT: float = -20.0     # deviation_pct below this -> severe_underperformance
@@ -69,12 +68,13 @@ def _safe_float(value) -> Optional[float]:
         return None
 
 
-def _expected_kwh(capacity_kwp: Optional[float]) -> Optional[float]:
-    """Expected daily yield in kWh: capacity x PEAK_SUN_HOURS x SYSTEM_EFFICIENCY_FACTOR.
-    None when the capacity is missing or not positive."""
+def _expected_kwh(capacity_kwp: Optional[float], month: Optional[int] = None) -> Optional[float]:
+    """Expected daily yield in kWh: capacity x benchmark.yield_per_kwp(month) (default: the
+    current UTC month). None when the capacity is missing or not positive."""
     if capacity_kwp is None or capacity_kwp <= 0:
         return None
-    return round(capacity_kwp * PEAK_SUN_HOURS * SYSTEM_EFFICIENCY_FACTOR, 2)
+    month = month or datetime.now(timezone.utc).month
+    return round(capacity_kwp * benchmark.yield_per_kwp(month), 2)
 
 
 def _deviation_pct(generation: float, expected: Optional[float]) -> Optional[float]:
@@ -428,7 +428,7 @@ def build_daily_summary(client) -> dict:
 
     return {
         "date":  date,
-        "psh":   PEAK_SUN_HOURS,
+        "psh":   benchmark.psh(datetime.now(timezone.utc).month),
         "plants": plant_summaries,
         "fleet_total": {
             "generation_kwh":           round(total_generation, 2),

@@ -28,7 +28,7 @@ API call budget per run (single plant, range within one month):
 
 Metric definitions (so numbers can be defended):
     Specific yield Yf  = E_AC [kWh] / P_STC [kWp]                   (kWh/kWp)
-    Expected yield     = P_STC x 4.5 PSH x 0.80 per day  (same basis as
+    Expected yield     = P_STC x the month's kWh/kWp benchmark (benchmark.py; same basis as
                          daily_summary.py -- a design-expectation ratio, NOT
                          an IEC 61724 PR)
     PR (IEC 61724)     = Yf / Yr, Yr = H_POA [kWh/m2] / 1 kW/m2. Only computed
@@ -66,6 +66,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+import benchmark
 from client import (
     ALARM_SEVERITY_DESCRIPTIONS,
     FusionSolarAPIError,
@@ -78,9 +79,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("generate_report")
 
-# Keep aligned with daily_summary.py (a third copy lives in health_config.yaml)
-PEAK_SUN_HOURS = 4.5               # kWh/kWp per day assumed for the expected yield
-SYSTEM_EFFICIENCY_FACTOR = 0.80    # multiplier for real-world losses
+# Expected yield per kWp comes from the per-month table in benchmark.py (shared with
+# daily_summary.py and health_digest.py).
 
 INVERTER_DEV_TYPES = (1, 38)  # String Inverter, Residential Inverter
 CALL_SPACING_S = 3.0          # gap between NBI calls to stay polite on quota
@@ -375,7 +375,13 @@ def analyse(plant: dict, days: list[dict], invs: list[dict], inv_days: dict,
     """
     cap = _f(plant.get("capacity"))
     n_days = (d_to - d_from).days + 1
-    exp_day = cap * PEAK_SUN_HOURS * SYSTEM_EFFICIENCY_FACTOR if cap else None
+    def exp_for(day_iso: str) -> Optional[float]:
+        """Expected kWh for one day: capacity x that day's month benchmark (None w/o capacity)."""
+        return cap * benchmark.yield_per_kwp(int(day_iso[5:7])) if cap else None
+
+    # Expected per day, one value per calendar day of the range (the benchmark varies by month).
+    exp_days = [exp_for((d_from + timedelta(days=i)).isoformat()) for i in range(n_days)]
+    exp_day = sum(exp_days) / n_days if cap and n_days else None   # period average, for display
 
     charge = _sum([d["charge_kwh"] for d in days])
     discharge = _sum([d["discharge_kwh"] for d in days])
@@ -391,7 +397,8 @@ def analyse(plant: dict, days: list[dict], invs: list[dict], inv_days: dict,
             d["import_kwh"] = max(0.0, round(d["load_kwh"] - d["pv_kwh"] + d["export_kwh"], 3))
             d["import_derived"] = True
         d["specific_yield"] = round(d["pv_kwh"] / cap, 3) if (cap and d["pv_kwh"] is not None) else None
-        d["vs_expected"] = round(d["pv_kwh"] / exp_day, 3) if (exp_day and d["pv_kwh"] is not None) else None
+        d_exp = exp_for(d["date"])
+        d["vs_expected"] = round(d["pv_kwh"] / d_exp, 3) if (d_exp and d["pv_kwh"] is not None) else None
         if cap and d["pv_kwh"] is not None and d["irradiation_kwh_m2"]:
             d["pr_iec"] = round((d["pv_kwh"] / cap) / d["irradiation_kwh_m2"], 3)
         else:
@@ -408,12 +415,12 @@ def analyse(plant: dict, days: list[dict], invs: list[dict], inv_days: dict,
     days_with_data = [d for d in days if d["pv_kwh"] is not None]
     missing_days = n_days - len(days_with_data)
     low_days = [d["date"] for d in days_with_data
-                if exp_day and d["pv_kwh"] < LOW_DAY_FRACTION * exp_day]
+                if exp_for(d["date"]) and d["pv_kwh"] < LOW_DAY_FRACTION * exp_for(d["date"])]
     ranked = sorted([d for d in days_with_data if d["specific_yield"] is not None],
                     key=lambda d: d["specific_yield"])
 
     yf_total = pv / cap if (pv is not None and cap) else None
-    expected_total = exp_day * n_days if exp_day else None
+    expected_total = sum(exp_days) if cap else None
 
     # PR only over days that have irradiance, else it's biased
     pr_days = [d for d in days_with_data if d["irradiation_kwh_m2"]]
@@ -474,8 +481,10 @@ def analyse(plant: dict, days: list[dict], invs: list[dict], inv_days: dict,
         },
         "period": {"from": d_from.isoformat(), "to": d_to.isoformat(), "days": n_days},
         "assumptions": {
-            "psh": PEAK_SUN_HOURS,
-            "efficiency_factor": SYSTEM_EFFICIENCY_FACTOR,
+            "expected_yield_kwh_per_kwp": {
+                f"{m:02d}": benchmark.yield_per_kwp(m)
+                for m in sorted({(d_from + timedelta(days=i)).month for i in range(n_days)})
+            },
             "expected_kwh_per_day": round(exp_day, 2) if exp_day else None,
             "low_day_threshold_fraction": LOW_DAY_FRACTION,
             "underperform_threshold": UNDERPERFORM_THRESHOLD,
@@ -535,7 +544,7 @@ def render_md(s: dict, errors: dict) -> str:
     L.append("| Metric | Value |")
     L.append("|---|---|")
     L.append(f"| PV energy (AC) | {_num(t['pv_kwh'])} kWh |")
-    L.append(f"| Expected ({a['psh']} PSH × {a['efficiency_factor']}) | {_num(t['expected_kwh'])} kWh |")
+    L.append(f"| Expected (monthly benchmark, avg {_num(a['expected_kwh_per_day'])} kWh/day) | {_num(t['expected_kwh'])} kWh |")
     L.append(f"| Yield vs expected | {_pct(k['yield_vs_expected'])} |")
     L.append(f"| Specific yield (period) | {_num(k['specific_yield_kwh_kwp'], 2)} kWh/kWp |")
     L.append(f"| Avg daily specific yield | {_num(k['avg_daily_specific_yield'], 2)} kWh/kWp/day |")
