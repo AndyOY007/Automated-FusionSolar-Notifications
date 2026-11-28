@@ -1,0 +1,18 @@
+# Serves the static dashboard folder on port 8081. LAN ONLY: the page has no login, so the
+# IPAddressDeny / IPAddressAllow lines make systemd drop any connection that does not come from
+# a private (LAN) address or this machine, even if the router forwards the port. If your LAN
+# uses other ranges, edit the Allow line.
+[Unit]
+Description=FusionSolar performance dashboard (static, LAN only)
+After=network.target
+
+[Service]
+User=translight-iot
+WorkingDirectory=/srv/fusionsolar/dashboard
+ExecStart=/usr/bin/python3 -m http.server 8081 --bind 0.0.0.0 --directory /srv/fusionsolar/dashboard
+Restart=on-failure
+IPAddressDeny=any
+IPAddressAllow=127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+
+[Install]
+WantedBy=multi-user.target

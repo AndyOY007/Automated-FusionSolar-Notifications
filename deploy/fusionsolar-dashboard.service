@@ -1,0 +1,21 @@
+# Live performance dashboard (FastAPI) on port 8080, with plant and date-range filters. It
+# reads fleet.db read-only on every request. LAN ONLY: no login, so the IPAddress lines make
+# systemd drop connections from anything but private addresses or this machine. If your LAN
+# uses other ranges, edit the Allow line. Needs fastapi and uvicorn in the venv
+# (pip install -r requirements.txt).
+[Unit]
+Description=FusionSolar performance dashboard (live API, LAN only)
+After=network.target
+
+[Service]
+User=translight-iot
+WorkingDirectory=/home/translight-iot/Automated-FusionSolar-Notifications
+# Same database the poller writes. Uncomment and edit only if the poller uses FS_DB_PATH.
+#Environment=FS_DB_PATH=/path/to/fleet.db
+ExecStart=/home/translight-iot/Automated-FusionSolar-Notifications/.venv/bin/uvicorn dashboard_app:app --host 0.0.0.0 --port 8080
+Restart=on-failure
+IPAddressDeny=any
+IPAddressAllow=127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+# One-shot job started by fusionsolar-dashboard-build.timer. Rebuilds the static performance
+# dashboard (index.html with the moving-average data embedded) from the rollup table in
+# fleet.db. Reads the database only; no Huawei API call. Same user and output area as the
+# digest job (/srv/fusionsolar).
+[Unit]
+Description=Build the static FusionSolar performance dashboard
+
+[Service]
+Type=oneshot
+User=translight-iot
+WorkingDirectory=/home/translight-iot/Automated-FusionSolar-Notifications
+ExecStart=/home/translight-iot/Automated-FusionSolar-Notifications/.venv/bin/python dashboard_build.py --out /srv/fusionsolar/dashboard

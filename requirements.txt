@@ -7,3 +7,7 @@ requests>=2.31.0
 APScheduler>=3.10.4
 # PyYAML: health_config.yaml and plants.yaml (health_digest.py)
 PyYAML>=6.0
+# FastAPI + uvicorn: the live performance dashboard (dashboard_app.py). The static page needs
+# neither. httpx is needed only to run test_dashboard.py.
+fastapi>=0.110
+uvicorn>=0.27

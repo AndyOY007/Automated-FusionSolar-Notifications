@@ -1,0 +1,11 @@
+[Unit]
+Description=Rebuild the static dashboard after the nightly rollup
+
+[Timer]
+# 00:45 UTC: the rollup (fusionsolar-rollup.timer) runs at 00:30 and takes seconds.
+OnCalendar=*-*-* 00:45:00
+# Persistent=true: if the Pi was off at 00:45, build once on boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

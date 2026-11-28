@@ -20,3 +20,6 @@ venv/
 .junie
 # Phase 2 local data: the poller's SQLite database (fleet.db) and the heartbeat state file
 data/
+
+# Built static dashboard (dashboard_build.py default output)
+site/

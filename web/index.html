@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plant Performance</title>
+<style>
+  /* Palette: the reference dataviz palette. Series 1 blue = short average, series 2 orange =
+     long average; everything else is neutral ink. Status colors are reserved for the status
+     column and always ship with an icon and a label. */
+  :root {
+    color-scheme: light;
+    --page: #f9f9f9; --surface: #ffffff;
+    --ink: #191919; --ink-2: #666666;
+    --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
+    --s1: #257de0; --s2: #f47230;
+    --good: #006c10; --warning: #a86a00; --critical: #dc3c3d;
+    --wash: rgba(11,11,11,0.05);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --page: #0b0b0b; --surface: #191919;
+      --ink: #efefef; --ink-2: #9c9c9c;
+      --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+      --s1: #338ced; --s2: #e76624;
+      --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+      --wash: rgba(255,255,255,0.07);
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919;
+    --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
+    --s1: #338ced; --s2: #e76624;
+    --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+    --wash: rgba(255,255,255,0.07);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { min-width: 0; max-width: 1200px; margin: 0 auto; padding: 20px 16px 48px; }
+  h1 { font-size: 20px; margin: 0; font-weight: 600; }
+  .sub { color: var(--ink-2); margin: 2px 0 16px; font-size: 13px; }
+
+  .filters { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 16px; }
+  select, input[type=date], .presets button {
+    font: inherit; color: var(--ink); background: var(--surface);
+    border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; min-height: 34px; }
+  .presets { display: inline-flex; gap: 4px; }
+  .presets button { cursor: pointer; }
+  .presets button:hover { background: var(--wash); }
+  .presets button[aria-pressed=true] { border-color: var(--s1); font-weight: 600; }
+  .presets button[aria-pressed=true]::before { content: "\2713\00a0"; }
+  label.range { color: var(--ink-2); font-size: 13px; display: inline-flex; gap: 6px; align-items: center; }
+  :focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+
+  .card { min-width: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 12px; color: var(--ink-2); font-size: 13px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .key { display: inline-block; width: 18px; height: 0; border-top: 2px solid; }
+  .key.dash { border-top-style: dashed; }
+  .key.dot { width: 8px; height: 8px; border: 0; border-radius: 50%; background: var(--ink-2); opacity: .7; }
+  .key.ring { width: 8px; height: 8px; border: 2px solid var(--ink-2); border-radius: 50%; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 12px; }
+  .grid .card h3 { margin: 0 0 2px; font-size: 14px; font-weight: 600; }
+  .grid .card .meta { color: var(--ink-2); font-size: 12px; margin-bottom: 6px; }
+  .canvas-wrap { position: relative; height: 200px; }
+  .big .canvas-wrap { height: 380px; }
+  .loading { opacity: .55; transition: opacity .15s; }
+
+  table { border-collapse: collapse; width: 100%; }
+  th, td { text-align: right; padding: 8px 10px; border-bottom: 1px solid var(--grid); font-variant-numeric: tabular-nums; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--ink-2); font-weight: 500; font-size: 12px; }
+  tbody tr.pick { cursor: pointer; }
+  tbody tr.pick:hover { background: var(--wash); }
+  .status { white-space: nowrap; font-weight: 500; }
+  .status.good { color: var(--good); } .status.warning { color: var(--warning); }
+  .status.critical, .status.down { color: var(--critical); } .status.nodata { color: var(--ink-2); }
+  .scroll { overflow-x: auto; }
+  details { margin-top: 12px; } summary { cursor: pointer; color: var(--ink-2); }
+  .empty { padding: 40px 0; text-align: center; color: var(--ink-2); }
+  section + section { margin-top: 16px; }
+  h2 { font-size: 14px; font-weight: 600; margin: 0 0 8px; }
+  @media (max-width: 560px) { .grid { grid-template-columns: minmax(0, 1fr); } .status { white-space: normal; } th, td { padding: 8px 6px; } th:nth-child(5), td:nth-child(5) { display: none; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Plant performance</h1>
+  <p class="sub" id="sub">Loading&hellip;</p>
+
+  <div class="filters" role="group" aria-label="Filters">
+    <label class="range">Plant
+      <select id="plant"></select>
+    </label>
+    <span class="presets" id="presets" role="group" aria-label="Date range">
+      <button type="button" data-days="14">14 days</button>
+      <button type="button" data-days="30">30 days</button>
+      <button type="button" data-days="90">90 days</button>
+      <button type="button" data-days="0">All</button>
+    </span>
+    <label class="range">From <input type="date" id="from"></label>
+    <label class="range">To <input type="date" id="to"></label>
+  </div>
+
+  <section class="card" id="summary-card">
+    <h2>Summary <span class="sub" style="font-weight:400">&mdash; kWh per kWp per day, as of the last day in range</span></h2>
+    <div class="scroll"><table id="summary">
+      <thead><tr><th>Plant</th><th>7-day avg</th><th>vs benchmark</th><th>30-day avg</th><th>7-day change</th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </section>
+
+  <section id="charts-section">
+    <div class="legend" id="legend" aria-label="Chart key"></div>
+    <div id="charts"></div>
+  </section>
+</main>
+
+<script src="vendor/chart.umd.min.js"></script>
+<script>
+// Static build: the build script replaces the null below with the whole payload and the page
+// filters it here. App mode (null): every filter change asks /api/data.
+const EMBEDDED = /*__EMBEDDED_DATA__*/null;
+
+const $ = (id) => document.getElementById(id);
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const STATUS = {
+  good:     {icon: "✓", label: "On track"},
+  warning:  {icon: "▲", label: "Below target"},
+  critical: {icon: "✕", label: "Well below"},
+  down:     {icon: "✕", label: "Not producing"},
+  nodata:   {icon: "–", label: "No data"},
+};
+const state = {plant: "", days: 30, from: "", to: ""};
+{ // bookmarkable view: ?plant=ID&days=N (0 = all) or ?from=YYYY-MM-DD&to=YYYY-MM-DD
+  const q = new URLSearchParams(location.search);
+  state.plant = q.get("plant") || ""; state.from = q.get("from") || ""; state.to = q.get("to") || "";
+  if (q.has("days")) state.days = Number(q.get("days")) || 0;
+}
+let charts = [];
+let lastData = null;
+
+function fmt(v, nd = 2) { return v === null || v === undefined ? "n/a" : v.toFixed(nd); }
+function pct(v) { return v === null || v === undefined ? "n/a" : Math.round(v * 100) + "%"; }
+function signed(v) { return v === null || v === undefined ? "n/a" : (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(2); }
+function shortDate(iso) { const d = new Date(iso + "T00:00:00Z"); return d.getUTCDate() + " " + d.toLocaleString("en-GB", {month: "short", timeZone: "UTC"}); }
+
+// ---- static mode: same slicing + summary as dashboard_data.py ------------------------------
+function summarise(series) {
+  const empty = {ma_short: null, ma_long: null, vs_bench: null, trend: null, as_of: null};
+  if (!series.length) return {...empty, status: "nodata"};
+  const l = series[series.length - 1];
+  if (l.ma_short === null) return {...empty, as_of: l.date, status: series.some((d) => d.counted) ? "down" : "nodata"};
+  const ratio = l.bench ? l.ma_short / l.bench : null;
+  const prev = series.length >= 8 ? series[series.length - 8].ma_short : null;
+  return {ma_short: l.ma_short, ma_long: l.ma_long, vs_bench: ratio, as_of: l.date,
+          trend: prev !== null ? l.ma_short - prev : null,
+          status: ratio === null ? "nodata" : ratio >= 0.85 ? "good" : ratio >= 0.60 ? "warning" : "critical"};
+}
+function sliceLocal(p, plant, from, to) {
+  const keep = (d) => (!from || d >= from) && (!to || d <= to);
+  const out = {...p, all_plants: p.plants.map((x) => ({id: x.id, name: x.name}))};
+  out.plants = p.plants.filter((x) => !plant || x.id === plant).map((x) => {
+    const days = x.days.filter((d) => keep(d.date));
+    return {...x, days, summary: summarise(days)};
+  });
+  out.fleet = p.fleet.filter((d) => keep(d.date));
+  if (out.fleet.length) { out.date_min = out.fleet[0].date; out.date_max = out.fleet[out.fleet.length - 1].date; }
+  return out;
+}
+
+async function getData() {
+  const useDays = !state.from && !state.to && state.days > 0;
+  if (EMBEDDED) {
+    let from = state.from;
+    if (useDays && EMBEDDED.date_max) {      // "last N days of data", not of the calendar
+      const d = new Date(EMBEDDED.date_max + "T00:00:00Z"); d.setUTCDate(d.getUTCDate() - state.days + 1);
+      from = d.toISOString().slice(0, 10);
+    }
+    return sliceLocal(EMBEDDED, state.plant, from, state.to);
+  }
+  const q = new URLSearchParams();
+  if (state.plant) q.set("plants", state.plant);
+  if (state.from) q.set("from", state.from);
+  if (state.to) q.set("to", state.to);
+  if (useDays) q.set("days", state.days);
+  const r = await fetch("api/data?" + q);
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+  return r.json();
+}
+
+// ---- rendering -------------------------------------------------------------------------
+const crosshair = {
+  id: "crosshair",
+  afterDatasetsDraw(chart) {
+    const a = chart.tooltip && chart.tooltip.getActiveElements ? chart.tooltip.getActiveElements() : [];
+    if (!a.length) return;
+    const x = a[0].element.x, {top, bottom} = chart.chartArea, c = chart.ctx;
+    c.save(); c.strokeStyle = css("--axis"); c.lineWidth = 1;
+    c.beginPath(); c.moveTo(x, top); c.lineTo(x, bottom); c.stroke(); c.restore();
+  },
+};
+
+function makeChart(canvas, plant, yMax, big) {
+  const days = plant.days, surface = css("--surface"), ink2 = css("--ink-2");
+  const s1 = css("--s1"), s2 = css("--s2"), ink = css("--ink");
+  const labels = days.map((d) => d.date);
+  const datasets = [
+    {label: "Daily", data: days.map((d) => d.sy), showLine: false, pointRadius: big ? 3.5 : 2.5,
+     pointBackgroundColor: days.map((d) => (d.counted ? ink2 : surface)), pointBorderColor: ink2,
+     pointBorderWidth: 1.5, order: 4},
+    {label: "7-day average", data: days.map((d) => d.ma_short), borderColor: s1, backgroundColor: s1,
+     borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, tension: 0.25, spanGaps: false, order: 1},
+    {label: "30-day average", data: days.map((d) => d.ma_long), borderColor: s2, backgroundColor: s2,
+     borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, tension: 0.25, spanGaps: false, order: 2},
+    {label: "Benchmark", data: days.map((d) => d.bench), borderColor: ink, backgroundColor: ink,
+     borderWidth: 1.25, borderDash: [6, 4], pointRadius: 0, pointHoverRadius: 0, stepped: true, order: 3},
+  ];
+  if (big) datasets.push({label: "Fleet median (7-day)", data: days.map((d) => d.fleet_ma), borderColor: ink2,
+     backgroundColor: ink2, borderWidth: 1.25, borderDash: [2, 3], pointRadius: 0, pointHoverRadius: 0,
+     tension: 0.25, order: 5});
+  return new Chart(canvas, {
+    type: "line", data: {labels, datasets}, plugins: [crosshair],
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      interaction: {mode: "index", intersect: false},
+      scales: {
+        x: {grid: {display: false}, border: {color: css("--axis")},
+            ticks: {color: ink2, maxTicksLimit: big ? 12 : 5, maxRotation: 0, callback(v) { return shortDate(this.getLabelForValue(v)); }}},
+        y: {min: 0, max: yMax, border: {display: false}, grid: {color: css("--grid")},
+            ticks: {color: ink2, maxTicksLimit: 6}, title: {display: big, text: "kWh / kWp / day", color: ink2}},
+      },
+      plugins: {
+        legend: {display: false},
+        tooltip: {
+          backgroundColor: surface, titleColor: ink, bodyColor: ink, footerColor: ink2,
+          borderColor: css("--axis"), borderWidth: 1, padding: 10, boxPadding: 4, usePointStyle: false,
+          callbacks: {
+            title: (items) => items.length ? shortDate(items[0].label) : "",
+            label: (c) => c.parsed.y === null ? null : c.dataset.label + ": " + c.parsed.y.toFixed(2),
+            footer: (items) => {
+              const d = days[items[0].dataIndex];
+              if (!d || d.sy === null) return "No data this day";
+              return (d.counted ? "" : "Not counted in averages (" + (d.quality || "no data") + ")\n") +
+                     fmt(d.energy_kwh, 0) + " kWh · peak " + fmt(d.peak_kw, 1) + " kW";
+            },
+          },
+        },
+      },
+    },
+  });
+}
+
+function renderLegend(big) {
+  const el = $("legend"); el.textContent = "";
+  const items = [["7-day average", "s1", ""], ["30-day average", "s2", ""], ["Benchmark", "ink", "dash"]];
+  if (big) items.push(["Fleet median (7-day)", "ink-2", "dash"]);
+  for (const [name, color, cls] of items) {
+    const s = document.createElement("span"), k = document.createElement("i");
+    k.className = "key " + cls; k.style.borderTopColor = "var(--" + color + ")";
+    s.append(k, name); el.append(s);
+  }
+  for (const [name, cls] of [["Day counted", "dot"], ["Day not counted (down / poor data)", "ring"]]) {
+    const s = document.createElement("span"), k = document.createElement("i");
+    k.className = "key " + cls; s.append(k, name); el.append(s);
+  }
+}
+
+function renderSummary(data) {
+  const tb = $("summary").tBodies[0]; tb.textContent = "";
+  for (const p of data.plants) {
+    const s = p.summary, st = STATUS[s.status], tr = tb.insertRow(); tr.className = "pick";
+    tr.tabIndex = 0;
+    const pick = () => { state.plant = p.id; $("plant").value = p.id; refresh(); };
+    tr.onclick = pick; tr.onkeydown = (e) => { if (e.key === "Enter") pick(); };
+    tr.insertCell().textContent = p.name;
+    tr.insertCell().textContent = fmt(s.ma_short);
+    const c = tr.insertCell(), span = document.createElement("span");
+    span.className = "status " + s.status; span.textContent = st.icon + " " + (s.vs_bench === null ? "" : pct(s.vs_bench) + " · ") + st.label;
+    c.append(span);
+    tr.insertCell().textContent = fmt(s.ma_long);
+    tr.insertCell().textContent = signed(s.trend);
+  }
+  $("summary-card").style.display = data.plants.length ? "" : "none";
+}
+
+function renderCharts(data) {
+  charts.forEach((c) => c.destroy()); charts = [];
+  const host = $("charts"); host.textContent = "";
+  if (!data.plants.length || !data.date_min) {
+    const e = document.createElement("div"); e.className = "card empty";
+    e.textContent = "No data in this range yet. The nightly rollup fills this in after midnight UTC.";
+    host.append(e); $("legend").textContent = ""; return;
+  }
+  const single = data.plants.length === 1;
+  renderLegend(single);
+  let yMax = 0;
+  for (const p of data.plants) for (const d of p.days)
+    yMax = Math.max(yMax, d.sy || 0, d.bench || 0, d.ma_short || 0);
+  yMax = Math.ceil(yMax * 1.1);       // shared scale across small multiples
+
+  if (single) {
+    const p = data.plants[0], card = document.createElement("div");
+    card.className = "card big";
+    const h = document.createElement("h3"); h.textContent = p.name + (p.kwp ? " · " + p.kwp + " kWp" : "");
+    const wrap = document.createElement("div"), cv = document.createElement("canvas");
+    wrap.className = "canvas-wrap"; wrap.append(cv); card.append(h, wrap); host.append(card);
+    charts.push(makeChart(cv, p, yMax, true));
+    host.append(dailyTable(p));
+  } else {
+    const grid = document.createElement("div"); grid.className = "grid";
+    for (const p of data.plants) {
+      const card = document.createElement("div"); card.className = "card";
+      const h = document.createElement("h3"); h.textContent = p.name;
+      const m = document.createElement("div"); m.className = "meta";
+      m.textContent = (p.kwp ? p.kwp + " kWp · " : "") + "7-day avg " + fmt(p.summary.ma_short);
+      const wrap = document.createElement("div"), cv = document.createElement("canvas");
+      wrap.className = "canvas-wrap"; wrap.append(cv); card.append(h, m, wrap); grid.append(card);
+      charts.push(makeChart(cv, p, yMax, false));
+    }
+    host.append(grid);
+  }
+}
+
+function dailyTable(p) {   // the table view of the chart: every visible day, newest first
+  const det = document.createElement("details"), sum = document.createElement("summary");
+  sum.textContent = "Daily values (table view)"; det.append(sum);
+  const wrap = document.createElement("div"); wrap.className = "scroll";
+  const t = document.createElement("table"), head = t.createTHead().insertRow();
+  for (const h of ["Date", "kWh/kWp", "7-day", "30-day", "Benchmark", "Energy kWh", "Peak kW", "Counted"])
+    head.append(Object.assign(document.createElement("th"), {textContent: h}));
+  const tb = t.createTBody();
+  for (const d of p.days.slice().reverse()) {
+    const r = tb.insertRow();
+    [d.date, fmt(d.sy), fmt(d.ma_short), fmt(d.ma_long), fmt(d.bench, 1), fmt(d.energy_kwh, 0),
+     fmt(d.peak_kw, 1), d.sy === null ? "no data" : d.counted ? "yes" : "no (" + d.quality + ")"]
+      .forEach((v) => { r.insertCell().textContent = v; });
+  }
+  wrap.append(t); det.append(wrap); return det;
+}
+
+function renderControls(data) {
+  const sel = $("plant");
+  if (sel.options.length <= 1) {
+    sel.textContent = "";
+    sel.append(new Option("All plants", ""));
+    for (const p of data.all_plants) sel.append(new Option(p.name, p.id));
+  }
+  sel.value = state.plant;
+  document.querySelectorAll("#presets button").forEach((b) =>
+    b.setAttribute("aria-pressed", String(!state.from && !state.to && Number(b.dataset.days) === state.days)));
+  $("from").value = state.from; $("to").value = state.to;
+  const when = EMBEDDED ? "Snapshot built " : "Live · data as of ";
+  $("sub").textContent = (data.date_min ? shortDate(data.date_min) + " – " + shortDate(data.date_max) + " · " : "") +
+    "daily yield in kWh per kWp · times UTC · " + when + data.generated_utc.replace("T", " ").replace("Z", " UTC");
+}
+
+async function refresh() {
+  document.body.classList.add("loading");
+  try {
+    const data = await getData();
+    lastData = data;
+    renderControls(data); renderSummary(data); renderCharts(data);
+  } catch (e) {
+    $("sub").textContent = "Could not load data: " + e.message;
+  } finally {
+    document.body.classList.remove("loading");
+  }
+}
+
+$("plant").onchange = (e) => { state.plant = e.target.value; refresh(); };
+$("presets").onclick = (e) => {
+  const b = e.target.closest("button"); if (!b) return;
+  state.days = Number(b.dataset.days); state.from = state.to = ""; refresh();
+};
+$("from").onchange = (e) => { state.from = e.target.value; refresh(); };
+$("to").onchange = (e) => { state.to = e.target.value; refresh(); };
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => lastData && refresh());
+refresh();
+</script>
+</body>
+</html>
