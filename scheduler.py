@@ -231,6 +231,22 @@ def _peaks_line(entry: dict) -> str:
     return f"{fmt('Peak solar', entry.get('peak_pv'))} | {fmt('Peak load', entry.get('peak_load'))}"
 
 
+def _peak_source_note(summary: dict) -> str:
+    """One-line footer saying where the peak figures came from, added to every daily report
+    (LLM or template) in code so the model cannot omit or reword it.
+
+    "history" = FusionSolar's stored 5-minute device data (the true peak at that resolution);
+    "polled"  = our own 30-minute/hourly polls (approximate, can miss a spike), used when the
+    history call failed; anything else = no source recorded."""
+    source = (summary.get("fleet_total") or {}).get("peak_source")
+    if source == "history":
+        return "Peaks: FusionSolar 5-minute history (actual)"
+    if source == "polled":
+        return ("Peaks: our own polls (approximate, may miss spikes) -- "
+                "FusionSolar history was unavailable")
+    return "Peaks: source unknown"
+
+
 def _fallback_template_report(summary: dict) -> str:
     """
     Plain-text template report used when LLM inference fails or times out.
@@ -251,7 +267,7 @@ def _fallback_template_report(summary: dict) -> str:
         f"📊 Daily Energy Report — {date}",
         f"Fleet total: {fleet.get('generation_kwh', 0):.1f} kWh generated "
         f"/ {fleet.get('expected_kwh', 0):.1f} kWh expected",
-        _peaks_line(fleet) + (" (polled, approximate)" if fleet.get("peak_source") == "polled" else ""),
+        _peaks_line(fleet),
         "",
     ]
 
@@ -372,6 +388,9 @@ def run_llm_report_job() -> None:
 
     if used_fallback or not report_text:
         report_text = _fallback_template_report(summary)
+
+    # Always say where the peaks came from (added here, not by the model).
+    report_text = f"{report_text}\n{_peak_source_note(summary)}"
 
     # ── Step 3: send to Telegram ──────────────────────────────────────
     # The text is plain, but it is sent with parse_mode="HTML" (the original comment on this
