@@ -39,6 +39,7 @@ Usage:
 # health_config.yaml's poll_schedule mirrors SCHEDULE_CONFIG and must be changed with it.
 
 import argparse
+import html
 import json
 import logging
 import os
@@ -216,19 +217,24 @@ def run_report_job() -> None:
 # Job 2: daily LLM analysis (new)
 # ─────────────────────────────────────────────────────────────────────
 
-def _peaks_line(entry: dict) -> str:
-    """"Peak solar 52.3 kW at 11:35 UTC | Peak load 18.1 kW at 13:05 UTC" for a fleet_total or
-    plant dict; a peak with no reading shows "n/a". Empty string if the dict has no peak keys."""
-    if "peak_pv" not in entry and "peak_load" not in entry:
-        return ""
+# Plain-English labels for the flags set in daily_summary.py; an unknown flag is shown with its
+# underscores replaced by spaces.
+FLAG_LABELS = {
+    "plant_offline": "offline",
+    "zero_generation": "no generation",
+    "severe_underperformance": "severely under target",
+    "moderate_underperformance": "under target",
+    "high_grid_import": "high grid import",
+    "no_consumption_data": "no consumption data",
+}
 
-    def fmt(label, pk):
-        pk = pk or {}
-        if pk.get("kw") is None:
-            return f"{label} n/a"
-        return f"{label} {pk['kw']:.1f} kW at {(pk.get('time_utc') or '')[11:16]} UTC"
 
-    return f"{fmt('Peak solar', entry.get('peak_pv'))} | {fmt('Peak load', entry.get('peak_load'))}"
+def _peak_text(pk) -> str:
+    """"328.7 kW at 11:00" for a {kw, time_utc} peak; "n/a" when there is no reading."""
+    pk = pk or {}
+    if pk.get("kw") is None:
+        return "n/a"
+    return f"{pk['kw']:.1f} kW at {(pk.get('time_utc') or '')[11:16]}"
 
 
 def _peak_source_note(summary: dict) -> str:
@@ -249,49 +255,66 @@ def _peak_source_note(summary: dict) -> str:
 
 def _fallback_template_report(summary: dict) -> str:
     """
-    Plain-text template report used when LLM inference fails or times out.
+    Telegram (HTML) template report; also the report sent when LLM inference fails or times out.
     Always sends *something* at 8pm even if the model crashes or OOMs.
-    Uses the same pre-computed summary dict as the LLM prompt.
+
+    Layout: a fleet block (energy vs expected, peak solar, peak load), a one-line status count,
+    then one short block per plant -- plants needing attention first, healthy ones after.
+    Plant names are HTML-escaped. Times are UTC. Uses the same dict as the LLM prompt.
 
     Args:
         summary: the dict from daily_summary.build_daily_summary().
 
-    Returns: the report text (fleet totals, plants needing attention, one line per plant with
-    generation, deviation and flags). It contains the plant names unescaped.
+    Returns: the report text, HTML-formatted (<b>, <i>) for parse_mode="HTML".
     """
+    esc = html.escape
     date   = summary.get("date", "today")
     fleet  = summary.get("fleet_total", {})
     plants = summary.get("plants", [])
 
+    gen = fleet.get("generation_kwh", 0) or 0
+    exp = fleet.get("expected_kwh", 0) or 0
+    pct = f" ({gen / exp * 100:.0f}% of target)" if exp else ""
+
+    bad  = [p for p in plants if p.get("flags")]
+    good = [p for p in plants if not p.get("flags")]
+
     lines = [
-        f"📊 Daily Energy Report — {date}",
-        f"Fleet total: {fleet.get('generation_kwh', 0):.1f} kWh generated "
-        f"/ {fleet.get('expected_kwh', 0):.1f} kWh expected",
-        _peaks_line(fleet),
+        f"\U0001F4CA <b>Daily Energy Report</b> \u2014 {esc(str(date))}",
         "",
+        "<b>FLEET</b>",
+        f"\u2600\uFE0F Generated: <b>{gen:,.1f}</b> / {exp:,.1f} kWh{pct}",
+        f"\u26A1 Peak solar: <b>{_peak_text(fleet.get('peak_pv'))}</b>",
+        f"\U0001F3ED Peak load: <b>{_peak_text(fleet.get('peak_load'))}</b>",
+        "",
+        f"\u2705 {len(good)} OK   \u26A0\uFE0F {len(bad)} need attention",
     ]
 
-    attention = fleet.get("plants_needing_attention") or []
-    if attention:
-        lines.append(f"⚠️ Needs attention: {', '.join(attention)}")
-        lines.append("")
+    def plant_block(p: dict) -> list:
+        g = p.get("generation_kwh")
+        dev = p.get("deviation_pct")
+        icon = "\u26A0\uFE0F" if p.get("flags") else "\u2705"
+        head = f"{icon} <b>{esc(str(p['name']))}</b>"
+        energy = f"{g:,.1f} kWh" if g is not None else "no data"
+        if dev is not None:
+            energy += f" ({dev:+.0f}%)"
+        block = [head, f"    {energy}"]
+        block.append(
+            f"    \u2600\uFE0F {_peak_text(p.get('peak_pv'))}  \u00B7  "
+            f"\U0001F3ED {_peak_text(p.get('peak_load'))}"
+        )
+        if p.get("flags"):
+            labels = [FLAG_LABELS.get(f, f.replace("_", " ")) for f in p["flags"]]
+            block.append(f"    <i>{esc(', '.join(labels))}</i>")
+        return block
 
-    for p in plants:
-        gen  = p.get("generation_kwh")
-        exp  = p.get("expected_kwh")
-        dev  = p.get("deviation_pct")
-        flags = p.get("flags") or []
+    for title, group in (("NEEDS ATTENTION", bad), ("RUNNING WELL", good)):
+        if group:
+            lines += ["", f"<b>{title}</b>"]
+            for p in group:
+                lines += [""] + plant_block(p)
 
-        gen_str = f"{gen:.1f} kWh" if gen is not None else "no data"
-        dev_str = f" ({dev:+.1f}%)" if dev is not None else ""
-        flag_str = f" ⚠️ {', '.join(flags)}" if flags else " ✔"
-        lines.append(f"  {p['name']}: {gen_str}{dev_str}{flag_str}")
-        peaks = _peaks_line(p)
-        if peaks:
-            lines.append(f"      {peaks}")
-
-    lines.append("")
-    lines.append("(Report generated from template — LLM inference unavailable)")
+    lines += ["", "<i>Times in UTC. Template report (LLM unavailable).</i>"]
     return "\n".join(lines)
 
 
