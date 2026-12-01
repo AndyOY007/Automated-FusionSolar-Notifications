@@ -49,14 +49,19 @@ sudo chown translight-iot /srv/fusionsolar/dashboard
 .venv/bin/python dashboard_build.py --out /srv/fusionsolar/dashboard
 ```
 ```
-sudo cp deploy/fusionsolar-dashboard-build.service deploy/fusionsolar-dashboard-build.timer deploy/fusionsolar-dashboard-static.service deploy/fusionsolar-dashboard.service /etc/systemd/system/
+sudo cp deploy/fusionsolar-rollup.service deploy/fusionsolar-rollup.timer deploy/fusionsolar-dashboard-build.service deploy/fusionsolar-dashboard-build.timer deploy/fusionsolar-dashboard-static.service deploy/fusionsolar-dashboard.service /etc/systemd/system/
 ```
 ```
 sudo systemctl daemon-reload
 ```
 ```
-sudo systemctl enable --now fusionsolar-dashboard-build.timer fusionsolar-dashboard-static.service fusionsolar-dashboard.service
+sudo systemctl enable --now fusionsolar-rollup.timer fusionsolar-dashboard-build.timer fusionsolar-dashboard-static.service fusionsolar-dashboard.service
 ```
+
+The rollup timer (00:30 UTC) is what adds each new day to the data; without it both pages
+stop at the last backfilled day, even though the build timer keeps running. Check that
+`systemctl list-timers 'fusionsolar-*'` lists both `fusionsolar-rollup.timer` and
+`fusionsolar-dashboard-build.timer`.
 
 Open `http://<pi-address>:8081` (static) or `http://<pi-address>:8080` (live) from a device on
 the same network. Find the Pi's address with `hostname -I`.
