@@ -18,6 +18,14 @@ Moving average: the mean of the counted days in the trailing N calendar days end
 date, shown only when at least MIN_DAYS counted days fall in the window (else None, so the line
 has a gap instead of a misleading value from one or two days).
 
+Demand-adjusted average (demand_adjust.py, spec health_analysis.md): alongside the original
+simple average every day also carries a confidence weight, consumption adequacy, solar
+contribution ratio and demand-limited flag, and every date a confidence-weighted 7-day average
+(`ma_wtd`) with its performance `health` (HEALTHY / WATCH / WARNING / INSUFFICIENT DATA /
+NOT PRODUCING), a `diagnostic` ("DEMAND-LIMITED" or None) and a separate `data_status`
+("DATA ERROR" or None). The original ma_short/ma_long and the legacy `status` stay unchanged
+during the testing period. Thresholds: the `demand_adjustment:` section of health_config.yaml.
+
 Payload shape (build_payload):
     {generated_utc, windows: {ma_short, ma_long}, date_min, date_max,
      plants: [{id, name, kwp, days: [{date, sy, counted, quality, energy_kwh, peak_kw, bench,
@@ -32,16 +40,30 @@ from __future__ import annotations
 import sqlite3
 import statistics
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
 
 import benchmark
+import demand_adjust as da
 
+CONFIG_PATH = Path(__file__).parent / "health_config.yaml"
 MA_SHORT = 7
 MA_LONG = 30
 MIN_DAYS_SHORT = 3
 MIN_DAYS_LONG = 7
 DOWN_DAY_FRACTION = 0.10
 COUNTED_QUALITY = ("full", "partial")
+
+
+def load_adjust_config(path: Optional[Path] = None) -> dict:
+    """demand_adjust settings: its DEFAULTS overridden by the `demand_adjustment:` section of
+    health_config.yaml. A missing file, missing section or unreadable YAML gives the defaults."""
+    try:
+        import yaml
+        data = yaml.safe_load((path or CONFIG_PATH).read_text()) or {}
+        return da.load_config(data.get("demand_adjustment") or {})
+    except Exception:
+        return da.load_config()
 
 
 def _dates(first: date, last: date) -> list:
@@ -69,17 +91,61 @@ def load_rows(conn: sqlite3.Connection) -> list:
     (the rollup has never run) or is empty."""
     conn.row_factory = sqlite3.Row
     try:
-        cur = conn.execute(
-            "SELECT date_utc, plant_id, plant_name, kwp, energy_kwh, peak_power_kw, "
-            "specific_yield, data_quality FROM daily_plant_stats ORDER BY date_utc")
+        # SELECT * so a table from before the consumption columns still loads (the demand-
+        # adjusted fields are then simply absent and every day keeps weight 1.0).
+        cur = conn.execute("SELECT * FROM daily_plant_stats ORDER BY date_utc")
     except sqlite3.OperationalError:
         return []
     return [dict(r) for r in cur]
 
 
-def build_payload(rows: list, now: Optional[datetime] = None) -> dict:
-    """The full payload (see module docstring) from load_rows() output."""
+def adjust_plant(days: dict, dates: list, cfg: dict) -> tuple:
+    """Demand-adjusted figures for one plant. `days` is {date: row}; returns
+    ({date: classify_day result}, {date: adjusted-average result}) over every date in `dates`.
+
+    The reference consumption for a day uses only earlier days whose consumption reading is
+    present, of counted data quality and balance-valid, so a missing or DATA ERROR day never
+    enters it. Days are classified in date order; the day itself is excluded from its own
+    reference."""
+    valid_cons = {}
+    for d, r in days.items():
+        if r.get("data_quality") not in cfg["counted_quality"]:
+            continue
+        bal = da.energy_balance(r.get("energy_kwh"), r.get("consumption_kwh"),
+                                r.get("export_kwh"), r.get("import_kwh"), cfg)
+        if bal["ok"]:
+            valid_cons[d] = r["consumption_kwh"]
+
+    cls = {}
+    for d in dates:
+        r = days.get(d)
+        if r is None:
+            continue
+        bench = benchmark.yield_per_kwp(d.month)
+        cls[d] = da.classify_day(r, d, da.reference_consumption(valid_cons, d, cfg), bench, cfg)
+
+    obs = {d: {"sy": days[d]["specific_yield"], "weight": c["weight"], "valid": c["valid"]}
+           for d, c in cls.items()}
+    res = {}
+    ever = False
+    for d in dates:
+        ever = ever or (d in cls and cls[d]["valid"])
+        ma = da.weighted_ma(obs, d, cfg)
+        health = da.health_status(ma, benchmark.yield_per_kwp(d.month), ever, cfg)
+        window = [cls[d - timedelta(days=k)] for k in range(cfg["window_days"])
+                  if (d - timedelta(days=k)) in cls]
+        n_dl = sum(1 for c in window if c["demand_limited"])
+        res[d] = {**ma, **health,
+                  "diagnostic": da.FLAG_DEMAND_LIMITED if n_dl >= cfg["diagnostic_min_days"] else None,
+                  "data_status": da.FLAG_DATA_ERROR if (d in cls and cls[d]["flag"] == da.FLAG_DATA_ERROR) else None}
+    return cls, res
+
+
+def build_payload(rows: list, now: Optional[datetime] = None, cfg: Optional[dict] = None) -> dict:
+    """The full payload (see module docstring) from load_rows() output. `cfg` is the
+    demand-adjustment settings (default: load_adjust_config())."""
     now = now or datetime.now(timezone.utc)
+    cfg = cfg or load_adjust_config()
     base = {
         "generated_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "windows": {"ma_short": MA_SHORT, "ma_long": MA_LONG},
@@ -123,9 +189,11 @@ def build_payload(rows: list, now: Optional[datetime] = None) -> dict:
         newest = days[max(days)]
         short = _trailing_mean(counted[pid], dates, MA_SHORT, MIN_DAYS_SHORT)
         long_ = _trailing_mean(counted[pid], dates, MA_LONG, MIN_DAYS_LONG)
+        cls, adj = adjust_plant(days, dates, cfg)
         series = []
         for d in dates:
             r = days.get(d)
+            c, a = cls.get(d), adj[d]
             series.append({
                 "date": d.isoformat(),
                 "sy": _r(r["specific_yield"]) if r else None,
@@ -137,6 +205,17 @@ def build_payload(rows: list, now: Optional[datetime] = None) -> dict:
                 "ma_short": short[d], "ma_long": long_[d],
                 "fleet": _r(fleet_median.get(d)),
                 "fleet_ma": fleet_short[d],
+                # demand-adjusted (None where the day has no row / no consumption data)
+                "weight": _r(c["weight"]) if c else None,
+                "adequacy": _r(c["adequacy"]) if c else None,
+                "contribution": _r(c["contribution"]) if c else None,
+                "demand_limited": c["demand_limited"] if c else None,
+                "flag": c["flag"] if c else None,
+                "consumption_kwh": _r(r.get("consumption_kwh"), 1) if r else None,
+                "export_kwh": _r(r.get("export_kwh"), 1) if r else None,
+                "ma_wtd": a["value"], "weight_sum": a["weight_sum"],
+                "health": a["health"], "severity": a["severity"],
+                "diagnostic": a["diagnostic"], "data_status": a["data_status"],
             })
         plants.append({
             "id": pid, "name": newest["plant_name"] or pid, "kwp": newest["kwp"],
@@ -150,6 +229,10 @@ def build_payload(rows: list, now: Optional[datetime] = None) -> dict:
 def summarise(series: list) -> dict:
     """Headline figures for one plant's day list, judged as of its LAST day.
 
+    Also the demand-adjusted fields of that day: ma_wtd (weighted 7-day average), weight_sum,
+    health, severity, diagnostic, data_status (see module docstring); the legacy `status`
+    below is unchanged.
+
     ma_short / ma_long: the 7-day and 30-day averages on that day; vs_bench: the 7-day average
     as a fraction of that day's benchmark (0.85 = 85 %); trend: change in the 7-day average over
     the last 7 days. status: 'good' (>= 85 % of benchmark), 'warning' (60-85 %), 'critical'
@@ -157,18 +240,26 @@ def summarise(series: list) -> dict:
     (fewer than MIN_DAYS_SHORT productive days in the last week, i.e. it has stopped
     producing); 'nodata' when it never had a counted day. A stale earlier average is never
     shown as current. Fields are None when unavailable."""
-    empty = {"ma_short": None, "ma_long": None, "vs_bench": None, "trend": None, "as_of": None}
+    empty = {"ma_short": None, "ma_long": None, "vs_bench": None, "trend": None, "as_of": None,
+             "ma_wtd": None, "weight_sum": None, "health": da.INSUFFICIENT, "severity": None,
+             "diagnostic": None, "data_status": None, "vs_bench_wtd": None}
     if not series:
         return {**empty, "status": "nodata"}
     last = series[-1]
+    adj = {k: last.get(k) for k in ("ma_wtd", "weight_sum", "health", "severity",
+                                    "diagnostic", "data_status")}
+    adj["health"] = adj["health"] or da.INSUFFICIENT
+    adj["vs_bench_wtd"] = (_r(adj["ma_wtd"] / last["bench"])
+                           if adj["ma_wtd"] is not None and last["bench"] else None)
     if last["ma_short"] is None:
         ever = any(d["counted"] for d in series)
-        return {**empty, "as_of": last["date"], "status": "down" if ever else "nodata"}
+        return {**empty, **adj, "as_of": last["date"], "status": "down" if ever else "nodata"}
     ratio = last["ma_short"] / last["bench"] if last["bench"] else None
     prev = series[-8]["ma_short"] if len(series) >= 8 else None
     status = ("nodata" if ratio is None else "good" if ratio >= 0.85
               else "warning" if ratio >= 0.60 else "critical")
     return {
+        **adj,
         "ma_short": last["ma_short"], "ma_long": last["ma_long"],
         "vs_bench": _r(ratio), "as_of": last["date"],
         "trend": _r(last["ma_short"] - prev) if prev is not None else None,
@@ -200,3 +291,41 @@ def slice_payload(payload: dict, plant_ids: Optional[list] = None,
     if out["fleet"]:
         out["date_min"], out["date_max"] = out["fleet"][0]["date"], out["fleet"][-1]["date"]
     return out
+
+
+def compare(payload: dict) -> list:
+    """Testing mode: each plant's original and weighted 7-day average side by side on its last
+    day, [{name, date, ma_short, ma_wtd, delta, weight_sum, health, legacy_status, diagnostic}],
+    for judging the new method against the old on real history."""
+    out = []
+    for p in payload["plants"]:
+        if not p["days"]:
+            continue
+        last, s = p["days"][-1], p["summary"]
+        delta = (round(last["ma_wtd"] - last["ma_short"], 3)
+                 if last["ma_wtd"] is not None and last["ma_short"] is not None else None)
+        out.append({"name": p["name"], "date": last["date"], "ma_short": last["ma_short"],
+                    "ma_wtd": last["ma_wtd"], "delta": delta, "weight_sum": last["weight_sum"],
+                    "health": s["health"], "legacy_status": s["status"],
+                    "diagnostic": s["diagnostic"]})
+    return out
+
+
+if __name__ == "__main__":
+    import argparse
+    import storage
+    ap = argparse.ArgumentParser(description="Compare the original and the demand-weighted "
+                                             "7-day averages on the stored history.")
+    ap.add_argument("--db", help="SQLite path (default: FS_DB_PATH or data/fleet.db).")
+    args = ap.parse_args()
+    conn = storage.connect_readonly(Path(args.db) if args.db else None)
+    try:
+        table = compare(build_payload(load_rows(conn)))
+    finally:
+        conn.close()
+    fmt = lambda v: "   -  " if v is None else f"{v:6.3f}"
+    print(f"{'plant':34} {'date':10} {'simple':>6} {'weighted':>8} {'delta':>6} {'wsum':>5}  health / legacy / diagnostic")
+    for t in table:
+        print(f"{t['name'][:34]:34} {t['date']:10} {fmt(t['ma_short'])} {fmt(t['ma_wtd']):>8} "
+              f"{fmt(t['delta'])} {t['weight_sum']:5.1f}  {t['health']} / {t['legacy_status']}"
+              f"{' / ' + t['diagnostic'] if t['diagnostic'] else ''}")

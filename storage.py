@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS snapshots (
   active_power_kw REAL,
   day_energy_kwh REAL,
   grid_power_kw REAL,
+  day_use_energy_kwh REAL,
+  day_export_energy_kwh REAL,
   inverter_states TEXT,
   alarms TEXT
 );
@@ -97,7 +99,19 @@ def connect(path: Optional[Path] = None) -> sqlite3.Connection:
     conn = sqlite3.connect(str(path), timeout=10)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after a database was first created (CREATE IF NOT EXISTS does not).
+    day_use_energy_kwh / day_export_energy_kwh: the plant's consumption and grid export since
+    local midnight, used by the demand-adjusted moving average. Older rows keep NULL."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(snapshots)")}
+    for col in ("day_use_energy_kwh", "day_export_energy_kwh"):
+        if col not in have:
+            conn.execute(f"ALTER TABLE snapshots ADD COLUMN {col} REAL")
+    conn.commit()
 
 
 @contextlib.contextmanager
@@ -208,13 +222,15 @@ def record_snapshots(run_id: Optional[int], snapshots: dict, plant_names: dict,
                 run_id, now, code, plant_names.get(code, code),
                 snap.get("pv_power_kw"), snap.get("day_energy_kwh"),
                 snap.get("grid_power_kw"),
+                snap.get("day_use_energy_kwh"), snap.get("day_export_energy_kwh"),
                 json.dumps(inverters), json.dumps(snap.get("active_alarms", []), default=str),
             ))
         with session() as conn:
             conn.executemany(
                 "INSERT INTO snapshots (run_id, ts_utc, plant_id, plant_name, "
-                "active_power_kw, day_energy_kwh, grid_power_kw, inverter_states, alarms) "
-                "VALUES (?,?,?,?,?,?,?,?,?)", rows,
+                "active_power_kw, day_energy_kwh, grid_power_kw, day_use_energy_kwh, "
+                "day_export_energy_kwh, inverter_states, alarms) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows,
             )
     except Exception:
         logger.exception("storage.record_snapshots failed (poll continues)")

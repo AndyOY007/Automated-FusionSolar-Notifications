@@ -67,9 +67,43 @@ CREATE TABLE IF NOT EXISTS daily_plant_stats (
   snapshots_count INTEGER,
   expected_polls INTEGER,
   data_quality TEXT,
+  consumption_kwh REAL,
+  export_kwh REAL,
+  import_kwh REAL,
   PRIMARY KEY (date_utc, plant_id)
 );
 """
+
+
+NEW_COLUMNS = ("consumption_kwh", "export_kwh", "import_kwh")
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Add the consumption/export/import columns to a daily_plant_stats created before them.
+    consumption_kwh and export_kwh are the day's last readings of the API's day_use_energy /
+    day_on_grid_energy counters (NULL for days polled before they were stored); import_kwh is an
+    independently metered import and stays NULL unless something supplies it."""
+    have = {r[1] for r in conn.execute("PRAGMA table_info(daily_plant_stats)")}
+    for col in NEW_COLUMNS:
+        if col not in have:
+            conn.execute(f"ALTER TABLE daily_plant_stats ADD COLUMN {col} REAL")
+    conn.commit()
+
+
+def day_counters(conn: sqlite3.Connection, day: datetime) -> dict:
+    """{plant_id: {"consumption": kWh|None, "export": kWh|None}} for one UTC day: the highest
+    value of each since-midnight counter among the day's successful polls (the counters only
+    grow, so the maximum is the end-of-day total and a mid-day reset does not lose the day).
+    Empty if the snapshots table predates those columns."""
+    try:
+        cur = conn.execute(
+            "SELECT s.plant_id, MAX(s.day_use_energy_kwh), MAX(s.day_export_energy_kwh) "
+            "FROM snapshots s JOIN poll_runs p ON p.id = s.run_id WHERE p.success = 1 "
+            "AND s.ts_utc >= ? AND s.ts_utc <= ? GROUP BY s.plant_id",
+            (hd.iso(day), hd.iso(day + timedelta(days=1) - timedelta(seconds=1))))
+    except sqlite3.OperationalError:
+        return {}
+    return {r[0]: {"consumption": r[1], "export": r[2]} for r in cur}
 
 
 def schedule_times(day: datetime, cfg: dict) -> list:
@@ -115,9 +149,11 @@ def compute_day(conn: sqlite3.Connection, day: datetime, cfg: dict, plants_cfg: 
     ys = [m["sy"] for m in per.values() if m["sy"]]
     median_sy = statistics.median(ys) if ys else None
 
+    counters = day_counters(conn, day)
     out = []
     for pid, rows in sorted(series.items()):
         m = per[pid]
+        c = counters.get(pid, {})
         powered = [x for x in rows if x["power"] is not None]
         peak = max(powered, key=lambda x: x["power"]) if powered else None
         out.append({
@@ -133,6 +169,9 @@ def compute_day(conn: sqlite3.Connection, day: datetime, cfg: dict, plants_cfg: 
             "snapshots_count": len(rows),
             "expected_polls": len(times),
             "data_quality": quality(len(rows), times, rows[-1]["ts"], m["energy"]),
+            "consumption_kwh": hd.r(c.get("consumption"), 2),
+            "export_kwh": hd.r(c.get("export"), 2),
+            "import_kwh": None,
         })
     return out
 
@@ -143,10 +182,11 @@ def write_rows(conn: sqlite3.Connection, rows: list) -> None:
         conn.executemany(
             "INSERT OR REPLACE INTO daily_plant_stats (date_utc, plant_id, plant_name, kwp, "
             "energy_kwh, peak_power_kw, peak_time_utc, specific_yield, fleet_relative, "
-            "snapshots_count, expected_polls, data_quality) VALUES "
+            "snapshots_count, expected_polls, data_quality, consumption_kwh, export_kwh, "
+            "import_kwh) VALUES "
             "(:date_utc, :plant_id, :plant_name, :kwp, :energy_kwh, :peak_power_kw, "
             ":peak_time_utc, :specific_yield, :fleet_relative, :snapshots_count, "
-            ":expected_polls, :data_quality)", rows)
+            ":expected_polls, :data_quality, :consumption_kwh, :export_kwh, :import_kwh)", rows)
 
 
 def snapshot_days(conn: sqlite3.Connection) -> list:
@@ -187,6 +227,7 @@ def main() -> int:
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
+        migrate(conn)
 
         if args.backfill:
             days = snapshot_days(conn)

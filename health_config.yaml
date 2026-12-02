@@ -53,3 +53,16 @@ consecutive_failures: 3
 # (0-3, 40960) are in neither list.
 fault_state_codes: [768]
 offline_state_codes: [769, 770, 771, 773, 774, 45056]
+
+# Demand-adjusted, confidence-weighted 7-day average (demand_adjust.py; read by dashboard_data.py).
+# Only list a key to change it; the defaults live in demand_adjust.DEFAULTS. Ratios are fractions.
+demand_adjustment:
+  balance_tolerance: 0.10        # |pv + import - export - consumption| / consumption above -> DATA ERROR
+  reference_days: 30             # rolling consumption reference window
+  reference_min_days: 7          # valid days needed for a reference (else adequacy unknown, weight 1)
+  adequacy_max: 0.70             # demand-limited needs consumption / reference below this ...
+  contribution_min: 0.80         # ... and pv / consumption at least this ...
+  export_tol_kwh: 1.0            # ... and export <= max(this, export_tol_frac x pv)
+  export_tol_frac: 0.01
+  min_effective_weight: 4.0      # sum of weights in the 7 days needed, else INSUFFICIENT DATA
+  watch_margin: 0.05             # WATCH band just above the healthy threshold (0 disables WATCH)

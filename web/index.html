@@ -110,7 +110,7 @@
   <section class="card" id="summary-card">
     <h2>Summary <span class="sub" style="font-weight:400">&mdash; kWh per kWp per day, as of the last day in range</span></h2>
     <div class="scroll"><table id="summary">
-      <thead><tr><th>Plant</th><th>7-day avg</th><th>vs benchmark</th><th>30-day avg</th><th>7-day change</th></tr></thead>
+      <thead><tr><th>Plant</th><th>7-day avg</th><th>Adjusted status</th><th>30-day avg</th><th>7-day change</th></tr></thead>
       <tbody></tbody>
     </table></div>
   </section>
@@ -136,6 +136,16 @@ const STATUS = {
   down:     {icon: "✕", label: "Not producing"},
   nodata:   {icon: "–", label: "No data"},
 };
+// Performance health from the demand-adjusted (confidence-weighted) 7-day average.
+function healthView(s) {
+  const h = s.health;
+  if (h === "HEALTHY") return {cls: "good", icon: "✓", label: "On track"};
+  if (h === "WATCH") return {cls: "warning", icon: "▲", label: "Watch"};
+  if (h === "WARNING") return s.severity === "critical" ? {cls: "critical", icon: "✕", label: "Well below"}
+                                                        : {cls: "warning", icon: "▲", label: "Below target"};
+  if (h === "NOT PRODUCING") return {cls: "down", icon: "✕", label: "Not producing"};
+  return {cls: "nodata", icon: "–", label: "Insufficient data"};
+}
 const state = {plant: "", days: 30, from: "", to: ""};
 { // bookmarkable view: ?plant=ID&days=N (0 = all) or ?from=YYYY-MM-DD&to=YYYY-MM-DD
   const q = new URLSearchParams(location.search);
@@ -152,13 +162,19 @@ function shortDate(iso) { const d = new Date(iso + "T00:00:00Z"); return d.getUT
 
 // ---- static mode: same slicing + summary as dashboard_data.py ------------------------------
 function summarise(series) {
-  const empty = {ma_short: null, ma_long: null, vs_bench: null, trend: null, as_of: null};
+  const empty = {ma_short: null, ma_long: null, vs_bench: null, trend: null, as_of: null,
+                 ma_wtd: null, weight_sum: null, health: "INSUFFICIENT DATA", severity: null,
+                 diagnostic: null, data_status: null, vs_bench_wtd: null};
   if (!series.length) return {...empty, status: "nodata"};
   const l = series[series.length - 1];
-  if (l.ma_short === null) return {...empty, as_of: l.date, status: series.some((d) => d.counted) ? "down" : "nodata"};
+  const adj = {ma_wtd: l.ma_wtd ?? null, weight_sum: l.weight_sum ?? null,
+               health: l.health || "INSUFFICIENT DATA", severity: l.severity ?? null,
+               diagnostic: l.diagnostic ?? null, data_status: l.data_status ?? null,
+               vs_bench_wtd: l.ma_wtd != null && l.bench ? l.ma_wtd / l.bench : null};
+  if (l.ma_short === null) return {...empty, ...adj, as_of: l.date, status: series.some((d) => d.counted) ? "down" : "nodata"};
   const ratio = l.bench ? l.ma_short / l.bench : null;
   const prev = series.length >= 8 ? series[series.length - 8].ma_short : null;
-  return {ma_short: l.ma_short, ma_long: l.ma_long, vs_bench: ratio, as_of: l.date,
+  return {...adj, ma_short: l.ma_short, ma_long: l.ma_long, vs_bench: ratio, as_of: l.date,
           trend: prev !== null ? l.ma_short - prev : null,
           status: ratio === null ? "nodata" : ratio >= 0.85 ? "good" : ratio >= 0.60 ? "warning" : "critical"};
 }
@@ -216,6 +232,8 @@ function makeChart(canvas, plant, yMax, big) {
      pointBorderWidth: 1.5, order: 4},
     {label: "7-day average", data: days.map((d) => d.ma_short), borderColor: s1, backgroundColor: s1,
      borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, tension: 0.25, spanGaps: false, order: 1},
+    {label: "7-day adjusted", data: days.map((d) => d.ma_wtd), borderColor: s1, backgroundColor: s1,
+     borderWidth: 2, borderDash: [2, 3], pointRadius: 0, pointHoverRadius: 4, tension: 0.25, spanGaps: false, order: 1},
     {label: "30-day average", data: days.map((d) => d.ma_long), borderColor: s2, backgroundColor: s2,
      borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, tension: 0.25, spanGaps: false, order: 2},
     {label: "Benchmark", data: days.map((d) => d.bench), borderColor: ink, backgroundColor: ink,
@@ -274,14 +292,16 @@ function renderLegend(big) {
 function renderSummary(data) {
   const tb = $("summary").tBodies[0]; tb.textContent = "";
   for (const p of data.plants) {
-    const s = p.summary, st = STATUS[s.status], tr = tb.insertRow(); tr.className = "pick";
+    const s = p.summary, st = healthView(s), tr = tb.insertRow(); tr.className = "pick";
     tr.tabIndex = 0;
     const pick = () => { state.plant = p.id; $("plant").value = p.id; refresh(); };
     tr.onclick = pick; tr.onkeydown = (e) => { if (e.key === "Enter") pick(); };
     tr.insertCell().textContent = p.name;
     tr.insertCell().textContent = fmt(s.ma_short);
     const c = tr.insertCell(), span = document.createElement("span");
-    span.className = "status " + s.status; span.textContent = st.icon + " " + (s.vs_bench === null ? "" : pct(s.vs_bench) + " · ") + st.label;
+    span.className = "status " + st.cls;
+    span.textContent = st.icon + " " + (s.vs_bench_wtd == null ? "" : pct(s.vs_bench_wtd) + " · ") + st.label +
+      (s.diagnostic ? " · demand-limited" : "") + (s.data_status ? " · data error" : "");
     c.append(span);
     tr.insertCell().textContent = fmt(s.ma_long);
     tr.insertCell().textContent = signed(s.trend);
@@ -332,13 +352,15 @@ function dailyTable(p) {   // the table view of the chart: every visible day, ne
   sum.textContent = "Daily values (table view)"; det.append(sum);
   const wrap = document.createElement("div"); wrap.className = "scroll";
   const t = document.createElement("table"), head = t.createTHead().insertRow();
-  for (const h of ["Date", "kWh/kWp", "7-day", "30-day", "Benchmark", "Energy kWh", "Peak kW", "Counted"])
+  for (const h of ["Date", "kWh/kWp", "7-day", "30-day", "Benchmark", "Energy kWh", "Peak kW", "Counted", "Adjusted 7-day", "Weight", "Demand", "Solar share", "Day flag"])
     head.append(Object.assign(document.createElement("th"), {textContent: h}));
   const tb = t.createTBody();
   for (const d of p.days.slice().reverse()) {
     const r = tb.insertRow();
     [d.date, fmt(d.sy), fmt(d.ma_short), fmt(d.ma_long), fmt(d.bench, 1), fmt(d.energy_kwh, 0),
-     fmt(d.peak_kw, 1), d.sy === null ? "no data" : d.counted ? "yes" : "no (" + d.quality + ")"]
+     fmt(d.peak_kw, 1), d.sy === null ? "no data" : d.counted ? "yes" : "no (" + d.quality + ")",
+     fmt(d.ma_wtd), fmt(d.weight, 2), d.adequacy == null ? "–" : pct(d.adequacy),
+     d.contribution == null ? "–" : pct(d.contribution), d.flag || "–"]
       .forEach((v) => { r.insertCell().textContent = v; });
   }
   wrap.append(t); det.append(wrap); return det;

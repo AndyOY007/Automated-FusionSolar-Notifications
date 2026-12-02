@@ -653,6 +653,8 @@ class FusionSolarNBIClient:
                 "stationCode": code,
                 "plant_health": "Unknown",
                 "day_energy_kwh": None,
+                "day_use_energy_kwh": None,
+                "day_export_energy_kwh": None,
                 "pv_power_kw": None,
                 "grid_power_kw": None,
                 "battery_power_kw": None,
@@ -753,6 +755,16 @@ class FusionSolarNBIClient:
                 day_power = row.get("dataItemMap", {}).get("day_power")
                 if day_power is not None:
                     snap["day_energy_kwh"] = float(day_power)
+                # Site consumption and grid export since midnight, same response. Kept as None
+                # when absent (a missing counter is not a zero) for the demand-adjusted average.
+                dim = row.get("dataItemMap", {})
+                for key, field in (("day_use_energy", "day_use_energy_kwh"),
+                                   ("day_on_grid_energy", "day_export_energy_kwh")):
+                    if dim.get(key) is not None:
+                        try:
+                            snap[field] = float(dim[key])
+                        except (TypeError, ValueError):
+                            pass
 
         # Stage 4 -- active alarms, ONE call across all plants. Only status == 1 (active)
         #     rows are kept. A failed alarm call must not discard the power data
