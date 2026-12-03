@@ -161,13 +161,14 @@ def classify_day(row: dict, day: date, reference: Optional[float], bench: Option
     consumption from reference_consumption(); `bench` the month's expected kWh/kWp.
 
     Returns {valid, flag, weight, adequacy, contribution, demand_limited, balance_error,
-    balance_ok, import_source}. `valid` is whether the day may enter the average at all; an
+    balance_ok, import_source, import_kwh, reference} (the last two None until the day passes the
+    validity checks). `valid` is whether the day may enter the average at all; an
     invalid day has weight 0 and flag INVALID (missing/poor/down) or DATA ERROR. A valid day
     with no consumption data keeps weight 1.0 and flag NO CONSUMPTION DATA: the original
     behaviour, not a guess."""
     res = {"valid": False, "flag": FLAG_INVALID, "weight": 0.0, "adequacy": None,
            "contribution": None, "demand_limited": False, "balance_error": None,
-           "balance_ok": None, "import_source": None}
+           "balance_ok": None, "import_source": None, "import_kwh": None, "reference": None}
     sy, pv, kwp = _num(row.get("specific_yield")), _num(row.get("energy_kwh")), _num(row.get("kwp"))
     if sy is None or sy < 0 or kwp is None or kwp <= 0:
         return res
@@ -178,7 +179,8 @@ def classify_day(row: dict, day: date, reference: Optional[float], bench: Option
 
     cons, export = _num(row.get("consumption_kwh")), _num(row.get("export_kwh"))
     bal = energy_balance(pv, cons, export, row.get("import_kwh"), cfg)
-    res.update(balance_error=bal["error"], balance_ok=bal["ok"], import_source=bal["import_source"])
+    res.update(balance_error=bal["error"], balance_ok=bal["ok"], import_source=bal["import_source"],
+               import_kwh=bal["import_kwh"], reference=reference)
     if bal["ok"] is False:
         res["flag"] = FLAG_DATA_ERROR              # not valid: reconciliation failed
         return res

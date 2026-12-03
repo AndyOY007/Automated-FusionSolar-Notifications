@@ -355,3 +355,15 @@ def test_rollup_migrates_an_old_daily_table(tmp_path):
         r[1] for r in conn.execute("PRAGMA table_info(daily_plant_stats)")}
     rollup.migrate(conn)                                           # idempotent
     conn.close()
+
+
+def test_diagnose_reports_the_working_for_one_plant():
+    rows = history([dict(sy=2.4, use=300.0)] * 3)
+    dg = dashboard_data.diagnose(rows, "plant", last_days=4, cfg=CFG)
+    assert [r["date"] for r in dg["rows"]][-1] == "2026-10-31" and len(dg["rows"]) == 4
+    last = dg["rows"][-1]
+    assert last["demand_limited"] and last["weight"] < 1 and last["reference"] == pytest.approx(500, abs=15)
+    assert last["in_original"] and last["in_adjusted"] and last["balance"] == "ok"
+    assert "x0.20" in dg["adjusted"] and dg["original"].endswith("2.971")
+    with pytest.raises(LookupError):
+        dashboard_data.diagnose(rows, "nope", cfg=CFG)

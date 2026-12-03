@@ -28,7 +28,9 @@ performance verdict. NOT PRODUCING is the old "down" case (fewer than 3 valid da
 window), kept so a dead plant is not reported as merely "insufficient".
 
 The original 7/30-day averages and legacy `status` are still computed and shown. Compare the
-two on stored history with `python dashboard_data.py [--db PATH]`.
+two on stored history with `python dashboard_data.py [--db PATH]`, and see one plant's day-by-day
+working (reference, adequacy, weight, which days count, the arithmetic of both averages) with
+`python dashboard_data.py --diagnose "plant name" [--days N]`.
 
 ## Rollout
 

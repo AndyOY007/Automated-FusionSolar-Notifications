@@ -13,7 +13,7 @@
     --page: #f9f9f9; --surface: #ffffff;
     --ink: #191919; --ink-2: #666666;
     --grid: #e7e7e7; --axis: #c2c2c2; --border: rgba(11,11,11,0.10);
-    --s1: #257de0; --s2: #f47230;
+    --s1: #257de0; --s2: #f47230; --s3: #7b3fc4;
     --good: #006c10; --warning: #a86a00; --critical: #dc3c3d;
     --wash: rgba(11,11,11,0.05);
   }
@@ -23,7 +23,7 @@
       --page: #0b0b0b; --surface: #191919;
       --ink: #efefef; --ink-2: #9c9c9c;
       --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
-      --s1: #338ced; --s2: #e76624;
+      --s1: #338ced; --s2: #e76624; --s3: #a98af0;
       --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
       --wash: rgba(255,255,255,0.07);
     }
@@ -33,7 +33,7 @@
     --page: #0b0b0b; --surface: #191919;
     --ink: #efefef; --ink-2: #9c9c9c;
     --grid: #303030; --axis: #474747; --border: rgba(255,255,255,0.10);
-    --s1: #338ced; --s2: #e76624;
+    --s1: #338ced; --s2: #e76624; --s3: #a98af0;
     --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
     --wash: rgba(255,255,255,0.07);
   }
@@ -129,13 +129,6 @@ const EMBEDDED = /*__EMBEDDED_DATA__*/null;
 
 const $ = (id) => document.getElementById(id);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-const STATUS = {
-  good:     {icon: "✓", label: "On track"},
-  warning:  {icon: "▲", label: "Below target"},
-  critical: {icon: "✕", label: "Well below"},
-  down:     {icon: "✕", label: "Not producing"},
-  nodata:   {icon: "–", label: "No data"},
-};
 // Performance health from the demand-adjusted (confidence-weighted) 7-day average.
 function healthView(s) {
   const h = s.health;
@@ -224,7 +217,7 @@ const crosshair = {
 
 function makeChart(canvas, plant, yMax, big) {
   const days = plant.days, surface = css("--surface"), ink2 = css("--ink-2");
-  const s1 = css("--s1"), s2 = css("--s2"), ink = css("--ink");
+  const s1 = css("--s1"), s2 = css("--s2"), s3 = css("--s3"), ink = css("--ink");
   const labels = days.map((d) => d.date);
   const datasets = [
     {label: "Daily", data: days.map((d) => d.sy), showLine: false, pointRadius: big ? 3.5 : 2.5,
@@ -232,8 +225,8 @@ function makeChart(canvas, plant, yMax, big) {
      pointBorderWidth: 1.5, order: 4},
     {label: "7-day average", data: days.map((d) => d.ma_short), borderColor: s1, backgroundColor: s1,
      borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, tension: 0.25, spanGaps: false, order: 1},
-    {label: "7-day adjusted", data: days.map((d) => d.ma_wtd), borderColor: s1, backgroundColor: s1,
-     borderWidth: 2, borderDash: [2, 3], pointRadius: 0, pointHoverRadius: 4, tension: 0.25, spanGaps: false, order: 1},
+    {label: "7-day adjusted", data: days.map((d) => d.ma_wtd), borderColor: s3, backgroundColor: s3,
+     borderWidth: 2.5, borderDash: [7, 4], pointRadius: 0, pointHoverRadius: 4, tension: 0.25, spanGaps: false, order: 1},
     {label: "30-day average", data: days.map((d) => d.ma_long), borderColor: s2, backgroundColor: s2,
      borderWidth: 2, pointRadius: 0, pointHoverRadius: 4, tension: 0.25, spanGaps: false, order: 2},
     {label: "Benchmark", data: days.map((d) => d.bench), borderColor: ink, backgroundColor: ink,
@@ -276,7 +269,7 @@ function makeChart(canvas, plant, yMax, big) {
 
 function renderLegend(big) {
   const el = $("legend"); el.textContent = "";
-  const items = [["7-day average", "s1", ""], ["30-day average", "s2", ""], ["Benchmark", "ink", "dash"]];
+  const items = [["7-day average", "s1", ""], ["7-day adjusted", "s3", "dash"], ["30-day average", "s2", ""], ["Benchmark", "ink", "dash"]];
   if (big) items.push(["Fleet median (7-day)", "ink-2", "dash"]);
   for (const [name, color, cls] of items) {
     const s = document.createElement("span"), k = document.createElement("i");

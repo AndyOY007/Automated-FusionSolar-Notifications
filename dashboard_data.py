@@ -311,18 +311,96 @@ def compare(payload: dict) -> list:
     return out
 
 
+def diagnose(rows: list, plant: str, last_days: int = 10, cfg: Optional[dict] = None) -> dict:
+    """Day-by-day working of both 7-day averages for one plant (id, or a case-insensitive part of
+    its name), for checking the demand adjustment against real history.
+
+    Returns {name, rows: [one dict per day of the last `last_days`: date, pv, sy, consumption,
+    reference, adequacy, contribution, import_kwh, export, balance, demand_limited, weight, flag,
+    in_original, in_adjusted], original: str, adjusted: str} where the last two are the
+    arithmetic of each average on the plant's last date. Raises LookupError for no/ambiguous
+    match."""
+    cfg = cfg or load_adjust_config()
+    want = plant.strip().lower()
+    names = {}
+    for r in rows:
+        names[r["plant_id"]] = r["plant_name"] or r["plant_id"]
+    hits = [pid for pid, n in names.items() if pid.lower() == want] or \
+           [pid for pid, n in names.items() if want in n.lower()]
+    if len(hits) != 1:
+        raise LookupError(f"{len(hits)} plants match {plant!r}: {sorted(names.values())}")
+    pid = hits[0]
+    days = {date.fromisoformat(r["date_utc"]): r for r in rows if r["plant_id"] == pid}
+    dates = _dates(min(days), max(days))
+    cls, adj = adjust_plant(days, dates, cfg)
+
+    def in_original(d):
+        r = days.get(d)
+        return bool(r) and r.get("specific_yield") is not None \
+            and r.get("data_quality") in COUNTED_QUALITY \
+            and r["specific_yield"] >= DOWN_DAY_FRACTION * benchmark.yield_per_kwp(d.month)
+
+    out = []
+    for d in dates[-last_days:]:
+        r, c = days.get(d), cls.get(d)
+        out.append({
+            "date": d.isoformat(), "pv": r and r.get("energy_kwh"), "sy": r and r.get("specific_yield"),
+            "consumption": r and r.get("consumption_kwh"), "reference": c and c["reference"],
+            "adequacy": c and c["adequacy"], "contribution": c and c["contribution"],
+            "import_kwh": c and c["import_kwh"], "export": r and r.get("export_kwh"),
+            "balance": None if not c else {True: "ok", False: "FAIL", None: "n/a"}[c["balance_ok"]],
+            "demand_limited": bool(c and c["demand_limited"]), "weight": c["weight"] if c else None,
+            "flag": c["flag"] if c else "NO ROW", "in_original": in_original(d),
+            "in_adjusted": bool(c and c["valid"]),
+        })
+    end = dates[-1]
+    win = [end - timedelta(days=k) for k in range(cfg["window_days"])]
+    ov = [days[d]["specific_yield"] for d in win if in_original(d)]
+    orig = (f"({' + '.join(f'{v:.3f}' for v in ov)}) / {len(ov)} = {sum(ov) / len(ov):.3f}"
+            if len(ov) >= MIN_DAYS_SHORT else f"only {len(ov)} counted day(s) in the window: no average")
+    terms = [(days[d]["specific_yield"], cls[d]["weight"]) for d in win if d in cls and cls[d]["valid"]]
+    wsum = sum(w for _, w in terms)
+    adjusted = (f"({' + '.join(f'{y:.3f}x{w:.2f}' for y, w in terms)}) / {wsum:.2f} = {adj[end]['value']}"
+                if adj[end]["value"] is not None else
+                f"sum(weights) = {wsum:.2f} < {cfg['min_effective_weight']}: {adj[end]['health']}")
+    return {"name": names[pid], "end": end.isoformat(), "rows": out, "original": orig, "adjusted": adjusted}
+
+
 if __name__ == "__main__":
     import argparse
     import storage
     ap = argparse.ArgumentParser(description="Compare the original and the demand-weighted "
                                              "7-day averages on the stored history.")
     ap.add_argument("--db", help="SQLite path (default: FS_DB_PATH or data/fleet.db).")
+    ap.add_argument("--diagnose", metavar="PLANT",
+                    help="Instead of the comparison, print the day-by-day working for one plant "
+                         "(plant id or part of its name).")
+    ap.add_argument("--days", type=int, default=10, help="With --diagnose: days to show.")
     args = ap.parse_args()
     conn = storage.connect_readonly(Path(args.db) if args.db else None)
     try:
-        table = compare(build_payload(load_rows(conn)))
+        all_rows = load_rows(conn)
+        table = [] if args.diagnose else compare(build_payload(all_rows))
     finally:
         conn.close()
+    if args.diagnose:
+        try:
+            dg = diagnose(all_rows, args.diagnose, args.days)
+        except LookupError as e:
+            raise SystemExit(str(e))
+        n = lambda v, nd=2: "-" if v is None else f"{v:.{nd}f}"
+        print(f"{dg['name']} (to {dg['end']})")
+        print(f"{'date':10} {'pv':>6} {'sy':>5} {'use':>6} {'ref':>6} {'adeq':>5} {'share':>5} {'imp':>6} "
+              f"{'exp':>5} {'bal':>4} {'DL':>2} {'w':>4} {'orig':>4} {'adj':>3}  flag")
+        for r in dg["rows"]:
+            print(f"{r['date']} {n(r['pv'], 0):>6} {n(r['sy']):>5} {n(r['consumption'], 0):>6} "
+                  f"{n(r['reference'], 0):>6} {n(r['adequacy']):>5} {n(r['contribution']):>5} "
+                  f"{n(r['import_kwh'], 0):>6} {n(r['export'], 1):>5} {(r['balance'] or '-'):>4} "
+                  f"{'Y' if r['demand_limited'] else 'n':>2} {n(r['weight']):>4} "
+                  f"{'yes' if r['in_original'] else 'no':>4} {'yes' if r['in_adjusted'] else 'no':>3}  {r['flag']}")
+        print("original =", dg["original"])
+        print("adjusted =", dg["adjusted"])
+        raise SystemExit(0)
     fmt = lambda v: "   -  " if v is None else f"{v:6.3f}"
     print(f"{'plant':34} {'date':10} {'simple':>6} {'weighted':>8} {'delta':>6} {'wsum':>5}  health / legacy / diagnostic")
     for t in table:
